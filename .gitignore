@@ -8,6 +8,10 @@ venv/
 __pycache__/
 *.py[cod]
 .reasonix/
+/.reva-update/
+/.reva-launch.lock
+/reva-release.json
+*.reva-key.pem
 
 # ---------- 登录态（含 cookie，绝不入库） ----------
 .browser-profile/
@@ -17,6 +21,7 @@ __pycache__/
 # douyin_data/ 是个人数据目录（收藏/喜欢/封面/播放记录/登录态），本仓库（公开）一律不入库；
 # .browser-profile/ 登录态同样留在外面。
 douyin_data/
+/downloads/
 history/
 shots/
 _shots/

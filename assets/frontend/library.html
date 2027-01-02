@@ -151,6 +151,17 @@
       <div class="snone" id="setnone" hidden>没有匹配的设置</div>
     </nav>
 
+    <template id="syncCacheSetting">
+      <div class="sec" data-search="视频自动暂存 同步 下载 缓存 离线 流量">
+        <div class="setting-line">
+          <label for="syncCacheEnabled">视频自动暂存</label>
+          <input id="syncCacheEnabled" type="checkbox" role="switch" aria-describedby="syncCacheHint syncCacheStatus" disabled>
+        </div>
+        <p id="syncCacheHint">同步时自动把新视频暂存到本机，便于离线播放。开启后会消耗额外网络流量，默认关闭。</p>
+        <p id="syncCacheStatus" role="status" hidden></p>
+        <button id="syncCacheRetry" class="ghost" type="button" hidden>重新读取</button>
+      </div>
+    </template>
     <div class="spane">
     <div class="pane on" data-pane="display" role="tabpanel">
     <div class="sec first">
@@ -192,7 +203,7 @@
     <div class="pane" data-pane="misc" role="tabpanel">
     <div class="sec first">
       <h3>已移出（分类）</h3>
-      <p>点<b>「移出」</b>或按 <kbd>X</kbd> 移出单条；点<b>「移出作者」</b>批量移出当前分类中的作品。<b>收藏与喜欢不受影响。</b>可在下方恢复。</p>
+      <p>点<b>「移出」</b>或按 <kbd data-shortcut="exclude">X</kbd> 移出单条；点<b>「移出作者」</b>批量移出当前分类中的作品。<b>收藏与喜欢不受影响。</b>可在下方恢复。</p>
       <p id="excsum" style="color:var(--faint)">正在读账本…</p>
       <div id="exclist"></div>
     </div>

@@ -11,10 +11,10 @@ BrandingText "Reva   ·   Windows x64"
 InstallDir "$LOCALAPPDATA\Programs\Reva"
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
-VIProductVersion "1.0.0.1"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey "ProductName" "Reva"
 VIAddVersionKey "FileDescription" "Reva Windows 安装程序"
-VIAddVersionKey "FileVersion" "1.0.0.1"
+VIAddVersionKey "FileVersion" "1.1.0.0"
 VIAddVersionKey "LegalCopyright" "Reva contributors"
 !include MUI2.nsh
 !include FileFunc.nsh
@@ -202,7 +202,7 @@ Section "Reva"
     ${EndIf}
     ClearErrors
     WriteRegStr HKCU "${ARP}" "DisplayName" "Reva"
-    WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.0.0"
+    WriteRegStr HKCU "${ARP}" "DisplayVersion" "1.1.0"
     WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\Reva.exe"
     WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${ARP}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'

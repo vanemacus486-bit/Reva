@@ -11,16 +11,20 @@ from reva.paths import DATA, PROFILE, ROOT, ACCOUNT
 from reva.accounts import (LIBRARY_KINDS, SCAN_MODES, SYNC_MODES, atomic_json,
                            managed_build_command, new_sync_mode, read_json, resumable_sync_run)
 import reva.progress as prog
+import net_gate
 from urllib.parse import urlsplit
 
 SELF_URL = 'https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383'
 SELF_HEADERS = {'Referer': 'https://www.douyin.com/', 'Accept': 'application/json'}
+# New/low-trust accounts are routed by Douyin to its official backup origin
+# for web APIs. Both hosts are HTTPS-only and still require the exact path.
+TRUSTED_DOUYIN_HOSTS = frozenset({'www.douyin.com', 'www-hj.douyin.com'})
 
 
 def trusted_url(url, path):
     try:
         parsed = urlsplit(url)
-        return (parsed.scheme == 'https' and parsed.hostname == 'www.douyin.com'
+        return (parsed.scheme == 'https' and parsed.hostname in TRUSTED_DOUYIN_HOSTS
                 and parsed.port in (None, 443) and not parsed.username and not parsed.password
                 and parsed.path == path)
     except (TypeError, ValueError):
@@ -411,7 +415,70 @@ def crawl_all(kind, fetch, directory, progress, *, limit=20000, delay=1.5, known
     raise Incomplete('达到安全分页上限，尚未到末页；已保留进度，可继续重试')
 
 
-def publish(kind, directory, *, baseline_ids=None):
+def sync_video_items(pages, converted, known):
+    from douyin_fav_http import _aweme
+    from reva.downloads import DownloadError, _metadata
+    fresh = {row['aweme_id']: row for row in converted if row['aweme_id'] not in known}
+    nonvideo = {'image', 'album', 'live', 'photo', '图文', '图集', '实况'}
+    items = []
+    for _, _, rows, _ in pages:
+        for raw in rows:
+            row = _aweme(raw)
+            aid = str(row.get('aweme_id') or '')
+            if aid not in fresh:
+                continue
+            video = row.get('video')
+            if (not isinstance(video, dict) or not any(video.get(key) for key in
+                    ('duration', 'play_addr', 'bit_rate')) or
+                    str(row.get('aweme_type')) == '68' or row.get('images') or
+                    any(row.get(key) for key in ('image_post_info', 'is_image', 'is_live_photo',
+                                                'is_live', 'room', 'live_room')) or
+                    any(str(row.get(key)).lower() in nonvideo for key in ('media_kind', 'media_type', 'kind'))):
+                continue
+            candidate = dict(fresh.pop(aid), media_kind='video')
+            candidate['author_uid'] = str(candidate.get('author_uid') or '')
+            try:
+                items.append(_metadata(candidate))
+            except DownloadError:
+                # Queueing only needs a valid ID; optional metadata can be malformed.
+                try:
+                    items.append(_metadata({'aweme_id': aid, 'media_kind': 'video'}))
+                except DownloadError:
+                    pass
+    return items
+
+
+def commit_library(kind, directory, path, old, output, pages, converted, cache_videos):
+    base = DATA.parent
+    pending_path = Path(directory) / (kind + '-sync-cache.json')
+    items = []
+    if cache_videos:
+        try:
+            from reva.sync_cache import is_enabled
+            if is_enabled(base, ACCOUNT):
+                committed = {item_id(row) for row in old}
+                pending = read_json(pending_path, [])
+                # Recover only entries whose library write actually landed.
+                items = [item for item in pending if item['aweme_id'] in committed]
+                other = 'likes' if kind == 'favorites' else 'favorites'
+                known = committed | {item_id(row) for row in library_rows(other)}
+                items.extend(sync_video_items(pages, converted, known))
+                if items:
+                    atomic_json(pending_path, items)
+        except Exception:
+            pass
+    if output is not None:
+        atomic_json(path, output)
+    if items:
+        try:
+            from reva.sync_cache import publish_sync
+            publish_sync(base, ACCOUNT, items)
+            pending_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def publish(kind, directory, *, baseline_ids=None, cache_videos=False):
     from douyin_fav_http import rows_for, _ms, _aweme, merge
     pages, ids = [], set()
     cursor_key = 'cursor' if kind == 'favorites' else 'max_cursor'
@@ -422,11 +489,8 @@ def publish(kind, directory, *, baseline_ids=None):
         ids.update(str(_aweme(row).get('aweme_id')) for row in rows if _aweme(row).get('aweme_id'))
     path = DATA / (kind + '.json')
     incremental = baseline_ids is not None
-    if incremental:
-        old = library_rows(kind)
-        target_ids = ids - {item_id(row) for row in old}
-    else:
-        target_ids = ids
+    old = library_rows(kind)
+    target_ids = ids - {item_id(row) for row in old} if incremental else ids
     converted = rows_for(pages, target_ids)
     if kind == 'likes':
         for row in converted:
@@ -448,12 +512,12 @@ def publish(kind, directory, *, baseline_ids=None):
                          for i, row in enumerate(old)), default=0) - len(unique)
             for i, row in enumerate(unique):
                 row['seq'] = first + i
-            atomic_json(path, unique + old)
+        commit_library(kind, directory, path, old, unique + old if unique else None,
+                       pages, unique, cache_videos)
         return len(ids - set(baseline_ids))
-    library_rows(kind)
     output, _, _ = merge(converted, path)
     # Append/merge only: even a verified end page never deletes existing user data.
-    atomic_json(path, output)
+    commit_library(kind, directory, path, old, output, pages, converted, cache_videos)
     return len(ids)
 
 
@@ -540,8 +604,13 @@ def check_session():
         save_session(account, 'unknown', message='网络、响应或会话资料异常，暂时无法确认登录状态；可重试')
 
 
-# Per request only. Large imports and progressing scans have no overall deadline.
+# A fresh profile may need to finish navigation and SPA hydration. Separate
+# overall collection-page preparation from a single HTTP request timeout.
 SYNC_REQUEST_TIMEOUT = 12
+SYNC_COLLECTION_PREPARATION_TIMEOUT = 45
+# A single timed-out/reset page is transient on Douyin's API; keep the saved
+# checkpoint and retry before ending the whole import.
+FAVORITE_TRANSPORT_RETRY_DELAYS = (2, 5)
 
 
 def sync(mode='full'):
@@ -595,8 +664,11 @@ def sync(mode='full'):
             libraries = {kind: library_rows(kind) for kind in LIBRARY_KINDS}
             config = {'mode': effective_mode,
                       'known_ids': {kind: sorted({item_id(row) for row in libraries[kind]})
-                                    for kind in incremental_kinds}}
+                                    for kind in incremental_kinds},
+                      'cache_videos': not resuming and effective_mode != 'initial' and any(libraries.values())}
             atomic_json(config_path, config)
+        # An empty starting library or a legacy checkpoint can represent a backfill.
+        cache_videos = effective_mode != 'initial' and config.get('cache_videos') is True
         known_ids = config.get('known_ids')
         if (not isinstance(known_ids, dict) or set(known_ids) != set(incremental_kinds) or
                 any(not isinstance(ids, list) or any(not isinstance(aid, str) for aid in ids)
@@ -618,7 +690,7 @@ def sync(mode='full'):
             # 复用刚验证过身份的同一会话抓模板：不新开可见窗口、不重新登录，
             # 避免二次打开 profile 与抓模板时落在错误 tab 上。
             template = verify_template(load_template() or grab_template_from_session(
-                session, quiet=True, wait_seconds=SYNC_REQUEST_TIMEOUT), user)
+                session, quiet=True, wait_seconds=SYNC_COLLECTION_PREPARATION_TIMEOUT), user)
         for kind in LIBRARY_KINDS:
             stage(prog.STAGE_FAV if kind == 'favorites' else prog.STAGE_LIKE)
             state.update(kind=kind, pages=0, received=0)
@@ -626,7 +698,9 @@ def sync(mode='full'):
 
             def fetch(cursor):
                 nonlocal template
-                for attempt in range(2):
+                refreshed = False
+                transport_retries = 0
+                while True:
                     try:
                         if kind == 'favorites':
                             return http_page(template, cursor, timeout=SYNC_REQUEST_TIMEOUT)
@@ -634,19 +708,28 @@ def sync(mode='full'):
                                          user['sec_uid'], cursor, wait_limit=0, retry_backoff=(2,),
                                          timeout=SYNC_REQUEST_TIMEOUT)
                     except TransportUnavailable:
-                        raise Incomplete('收藏请求失败，已保留同步进度，请检查网络后重试') from None
+                        if kind == 'favorites' and transport_retries < len(FAVORITE_TRANSPORT_RETRY_DELAYS):
+                            time.sleep(FAVORITE_TRANSPORT_RETRY_DELAYS[transport_retries])
+                            transport_retries += 1
+                            net_gate.reset_cache()
+                            continue
+                        label = '收藏' if kind == 'favorites' else '喜欢'
+                        raise Incomplete(
+                            f'{label}请求未返回（超时或连接中断），已保留同步进度，可继续同步/重试') from None
                     except TemplateExpired:
-                        if attempt:
+                        if refreshed:
                             raise SessionExpired('会话失效或访问受限，请重新扫码验证后重试')
                         with DouyinSession(headless=True) as refresh:
                             owner = identity(refresh, timeout=SYNC_REQUEST_TIMEOUT * 1000)
                             if any(owner[key] != user[key] for key in ('uid', 'sec_uid')):
                                 raise SessionExpired('刷新模板时浏览器身份与所选账号不符，已停止同步')
                             template = verify_template(grab_template_from_session(
-                                refresh, quiet=True, wait_seconds=SYNC_REQUEST_TIMEOUT), user)
+                                refresh, quiet=True, wait_seconds=SYNC_COLLECTION_PREPARATION_TIMEOUT), user)
+                        refreshed = True
+                        transport_retries = 0
             baseline = known_ids.get(kind)
             cp = crawl_all(kind, fetch, directory, progress, known_ids=baseline)
-            state['counts'][kind] = publish(kind, directory, baseline_ids=baseline)
+            state['counts'][kind] = publish(kind, directory, baseline_ids=baseline, cache_videos=cache_videos)
             state['stop_reasons'][kind] = cp.get('stop_reason', 'end')
             atomic_json(state_path, state)
         stage(prog.STAGE_REBUILD)

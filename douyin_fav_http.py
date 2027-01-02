@@ -137,6 +137,36 @@ def _persist_template(got):
     target.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def _safe_page_route(page):
+    """Only retain a coarse page class; never write a full URL or account id."""
+    try:
+        from urllib.parse import urlsplit
+        path = urlsplit(page.url or '').path
+        if path == '/':
+            return '/'
+        if path.startswith('/user/self'):
+            return '/user/self'
+        if path.startswith('/user/'):
+            return '/user/*'
+        if path.startswith('/login'):
+            return '/login'
+        if 'verify' in path:
+            return '/verify'
+        return 'other'
+    except Exception:
+        return 'unknown'
+
+
+def _write_capture_diagnostic(record):
+    """Fail-open, redacted evidence for the collection-page preparation phase."""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        (DATA / 'collection-prepare-diagnostics.json').write_text(
+            json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
 def grab_template_from_session(session, quiet=False, wait_seconds=30):
     """在已打开的已验证会话里抓一次 listcollection 真实请求，存成 HTTP 模板。
 
@@ -150,40 +180,66 @@ def grab_template_from_session(session, quiet=False, wait_seconds=30):
             print(*a, flush=True)
 
     from urllib.parse import urlsplit
+    from reva.account_worker import trusted_url
     got = {}
+    page = session.page
+    budget = float(wait_seconds)
+    started = time.monotonic()
+    deadline = started + budget
+    diag = {'at': datetime.datetime.now().isoformat(timespec='seconds'),
+            'outcome': 'running', 'wait_seconds': budget, 'elapsed_seconds': 0.0,
+            'navigation_attempts': 0, 'tab_clicks': 0,
+            'collection_requests': 0, 'accepted_requests': 0, 'accepted_host': None,
+            'last_navigation_error': None, 'error_type': None, 'page_route': 'unknown'}
 
     def on_req(req):
         if got:
             return
         try:
             parsed = urlsplit(req.url)
-            trusted = (parsed.scheme == 'https' and parsed.hostname == 'www.douyin.com'
-                       and parsed.port in (None, 443) and not parsed.username
-                       and not parsed.password
-                       and parsed.path == '/aweme/v1/web/aweme/listcollection/'
-                       and req.method == 'POST')
+            if parsed.path == '/aweme/v1/web/aweme/listcollection/':
+                diag['collection_requests'] += 1
+            trusted = (req.method == 'POST' and
+                       trusted_url(req.url, '/aweme/v1/web/aweme/listcollection/'))
             if not trusted:
                 return
+            diag['accepted_requests'] += 1
+            diag['accepted_host'] = parsed.hostname
             got.update(url=req.url, headers=dict(req.headers),
                        post=req.post_data or '', method=req.method)
         except (TypeError, ValueError):
             return
 
-    page = session.page
-    deadline = time.monotonic() + wait_seconds
     page.on('request', on_req)
     try:
         log('>>> 抓 HTTP 模板：等待收藏页就绪并捕获官方请求…')
+        diag['navigation_attempts'] += 1
         page.goto(FAVORITE_URL, wait_until='domcontentloaded',
-                  timeout=max(1, int(wait_seconds * 1000)))
-        next_click = time.monotonic()
+                  timeout=max(1, int(min(budget, 45) * 1000)))
+        next_click = 0
+        next_navigation = time.monotonic() + 5
         while not got:
             now = time.monotonic()
             remaining = deadline - now
             if remaining <= 0:
-                raise RuntimeError(f'{wait_seconds:g} 秒内未捕获官方收藏请求，页面可能尚未就绪；登录状态保留，可重试同步')
+                diag['outcome'] = 'timeout'
+                raise RuntimeError(f'{budget:g} 秒内未捕获官方收藏请求；已尝试重载本人收藏页，可重试同步，登录资料保留')
+            # A fresh login can land on the generic homepage during SPA hydration.
+            # Re-navigate to the concrete collection view, not just click a tab.
+            if now >= next_navigation:
+                diag['navigation_attempts'] += 1
+                try:
+                    page.goto(FAVORITE_URL, wait_until='domcontentloaded',
+                              timeout=max(1, int(min(15, remaining) * 1000)))
+                except Exception as exc:
+                    diag['last_navigation_error'] = type(exc).__name__
+                    if time.monotonic() >= deadline:
+                        raise
+                next_navigation = time.monotonic() + 8
+                next_click = 0
             if now >= next_click:
-                _click_collection_tab(page, timeout=min(0.5, remaining))
+                if _click_collection_tab(page, timeout=min(0.5, remaining)):
+                    diag['tab_clicks'] += 1
                 next_click = time.monotonic() + 2
             # Playwright's synchronous callbacks are dispatched by its own event
             # loop. time.sleep blocks request delivery and misses hydration.
@@ -193,9 +249,18 @@ def grab_template_from_session(session, quiet=False, wait_seconds=30):
         got['cookie'] = '; '.join(f"{c['name']}={c['value']}" for c in cookies)
         got['saved_at'] = datetime.datetime.now().isoformat(timespec='seconds')
         _persist_template(got)
+        diag['outcome'] = 'captured'
         log(f'>>> 模板已保存（cookie {len(got["cookie"])} 字节）')
         return got
+    except BaseException as exc:
+        if diag['outcome'] == 'running':
+            diag['outcome'] = 'error'
+            diag['error_type'] = type(exc).__name__
+        raise
     finally:
+        diag['elapsed_seconds'] = round(max(0.0, time.monotonic() - started), 3)
+        diag['page_route'] = _safe_page_route(page)
+        _write_capture_diagnostic(diag)
         page.remove_listener('request', on_req)
 
 

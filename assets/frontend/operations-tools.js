@@ -179,3 +179,234 @@
   window.addEventListener('pagehide', () => { stopped = true; clearTimeout(timer); });
   timer = setTimeout(poll, 1800);
 })();
+
+(function bridgeRecycleCheck(){
+  'use strict';
+  if (window.__bridgeReadOnlySmoke) return;
+  const sortBar = document.getElementById('sortBar');
+  if (!sortBar) return;
+  const account = window.BRIDGE_ACCOUNT?.id || 'legacy';
+  const port = window.BRIDGE_ACCOUNT?.port || 9021;
+  const token = window.BRIDGE_AUTH;
+  let stopped = false, running = false, job = null, historyLoad = 0, offset = 0;
+  let stopProbe = null, refreshedJob = null;
+  const ownScope = () => !stopped && token === window.BRIDGE_AUTH &&
+    account === (window.BRIDGE_ACCOUNT?.id || 'legacy') && port === (window.BRIDGE_ACCOUNT?.port || 9021);
+  const active = () => !!token && ownScope();
+  function button(id, label){
+    const node = document.createElement('button');
+    node.type = 'button'; node.className = 'ctool'; node.id = id; node.textContent = label;
+    return node;
+  }
+  const controls = document.createElement('div');
+  controls.id = 'recycleCheckTools';
+  const check = button('recycleCheck', '检查恢复');
+  const history = button('recycleCheckHistory', '检查记录');
+  history.setAttribute('aria-haspopup', 'dialog');
+  history.setAttribute('aria-controls', 'recycleCheckLog');
+  const progress = document.createElement('span');
+  progress.id = 'recycleCheckProgress';
+  progress.setAttribute('role', 'status');
+  controls.append(check, history, progress);
+  sortBar.after(controls);
+
+  const dialog = document.createElement('dialog');
+  dialog.id = 'recycleCheckLog';
+  dialog.setAttribute('aria-labelledby', 'recycleCheckLogTitle');
+  const head = document.createElement('header');
+  const title = document.createElement('h2');
+  title.id = 'recycleCheckLogTitle'; title.textContent = '检查记录';
+  const close = button('recycleCheckLogClose', '关闭');
+  close.autofocus = true;
+  head.append(title, close);
+  const logStatus = document.createElement('p'); logStatus.setAttribute('role', 'status');
+  const records = document.createElement('ol');
+  const more = button('recycleCheckLogMore', '查看更多'); more.hidden = true;
+  dialog.append(head, logStatus, records, more);
+  document.body.append(dialog);
+  close.onclick = () => dialog.close();
+  dialog.addEventListener('close', () => {
+    // Ignore a queued close event if the dialog was already reopened.
+    if (dialog.open) return;
+    historyLoad++;
+    records.replaceChildren();
+    if (!controls.hidden && active()) history.focus();
+  });
+  for (const region of [controls, dialog]){
+    region.addEventListener('keydown', e => e.stopPropagation());
+    region.addEventListener('keyup', e => e.stopPropagation());
+  }
+
+  function paintControls(){
+    check.disabled = running || !active();
+    history.disabled = !active();
+    check.textContent = job?.state === 'refresh_failed' ? '重试刷新' : '检查恢复';
+  }
+  window.bridgeRecycleView = visible => {
+    controls.hidden = !visible;
+    if (!ownScope()) {
+      stopProbe?.();
+      progress.textContent = '';
+    }
+    if ((controls.hidden || !active()) && dialog.open) dialog.close();
+    paintControls();
+    if (visible) followCheck(false);
+  };
+
+  async function request(action, args = {}){
+    if (!active()) throw new Error('scope');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const response = await bridgeFetch(RESOLVER + '/recycle/check', {
+        method:'POST', cache:'no-store', signal:controller.signal,
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({account, action, ...args})
+      });
+      const result = await response.json();
+      if (!active() || result.account !== account || !response.ok || !result.ok) throw new Error('recycle');
+      return result;
+    } finally { clearTimeout(timer); }
+  }
+
+  function decode(url){
+    return new Promise(resolve => {
+      const video = document.createElement('video');
+      if (typeof video.requestVideoFrameCallback !== 'function') return resolve(false);
+      video.muted = video.defaultMuted = video.playsInline = true;
+      video.volume = 0;
+      video.preload = 'auto';
+      let finished = false;
+      const finish = success => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        stopProbe = video.onerror = video.onloadedmetadata = null;
+        video.cancelVideoFrameCallback(frame);
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        resolve(success);
+      };
+      const timer = setTimeout(() => finish(false), 10000);
+      const frame = video.requestVideoFrameCallback((_, metadata) => {
+        finish(active() && metadata.presentedFrames > 0 && metadata.width > 0 && metadata.height > 0);
+      });
+      stopProbe = () => finish(false);
+      video.onloadedmetadata = () => { if (!video.videoWidth || !video.videoHeight) finish(false); };
+      video.onerror = () => finish(false);
+      video.src = url;
+      video.play().catch(() => finish(false));
+    });
+  }
+
+  function paintJob(){
+    const {state, checked, total, restored, audit_warning: warning} = job;
+    const messages = {
+      running: total ? `已检查 ${checked} / ${total}` : '正在读取回收站…',
+      rebuilding: warning ? '正在刷新本地库…' : `已恢复 ${restored} 条，正在刷新本地库…`,
+      complete: warning ? '本地库已刷新' : total ? `检查 ${total} 条，恢复 ${restored} 条` +
+        (restored ? ' · 可回原列表继续观看，已恢复作品见「检查记录」' : '') : '回收站为空',
+      failed: '检查失败，可重试',
+      refresh_failed: warning ? '本地库刷新失败' : `已恢复 ${restored} 条，刷新失败`
+    };
+    const text = (messages[state] || '') + (warning ? ' · 部分记录待确认' : '');
+    if (progress.textContent !== text) progress.textContent = text;
+  }
+
+  const inProgress = state => state === 'running' || state === 'rebuilding';
+  async function followCheck(interactive){
+    if (running || !active()) return;
+    const wasRunning = inProgress(job?.state);
+    running = true;
+    paintControls();
+    if (interactive) progress.textContent = '正在连接播放服务…';
+    try {
+      const connected = await (interactive ? ensureCats() : pingResolver(1200));
+      if (!connected || !active()) throw new Error('resolver');
+      job = await request('status');
+      if (interactive && !inProgress(job.state)) {
+        if (job.state === 'refresh_failed') job = await request('refresh', {id:job.id});
+        else if (!wasRunning || job.state === 'idle') job = await request('start');
+      }
+      while (active()) {
+        paintJob();
+        if (!inProgress(job.state)) break;
+        const candidate = job.candidate;
+        if (candidate) {
+          const decoded = await decode(candidate.url);
+          job = await request('confirm', {id:job.id, ticket:candidate.ticket, decoded});
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 750));
+          job = await request('status');
+        }
+      }
+      if (active() && job.state === 'complete' && (job.restored || job.audit_warning) && refreshedJob !== job.id) {
+        refreshedJob = job.id;
+        checkFresh();
+      }
+      if (active() && dialog.open) loadHistory(true);
+    } catch (_) {
+      if (interactive && active()) progress.textContent = '连接中断，可重试或查看检查记录';
+    } finally {
+      running = false;
+      paintControls();
+    }
+  }
+  check.onclick = () => followCheck(true);
+
+  const results = {
+    restored:'已恢复，检查时确认可播放', still_gone:'仍不可用', manual:'手动移入，保留', invalid:'条目或原来源异常，保留',
+    login:'登录无法确认', network:'网络请求失败', unconfirmed:'可播放状态未确认', unsupported:'作品类型未验证',
+    check_failed:'解析失败', frame_failed:'播放器未能播放', frame_timeout:'未收到播放确认',
+    changed:'检查期间条目或来源已变化', write_failed:'回收站写入失败', commit_unknown:'恢复记录未确认'
+  };
+  const destinations = {fav:'收藏', like:'喜欢'};
+  function appendRecord(row){
+    const item = document.createElement('li');
+    const name = document.createElement('strong');
+    const detail = document.createElement('span');
+    const when = new Date(row.at);
+    name.textContent = row.title ? `${row.title}（${row.id}）` : String(row.id);
+    const to = row.after === 'original' ? row.sources.map(key => destinations[key]).filter(Boolean).join('、') :
+      row.after === 'bin' ? '回收站' : '待确认';
+    detail.textContent = `${Number.isNaN(when.getTime()) ? '时间未知' : when.toLocaleString()} · 回收站 → ${to} · ${results[row.result] || '结果未确认'}`;
+    item.append(name, detail);
+    records.append(item);
+  }
+  async function loadHistory(reset){
+    const generation = ++historyLoad;
+    const current = () => generation === historyLoad && active() && dialog.open;
+    if (reset) { offset = 0; records.replaceChildren(); }
+    more.hidden = true;
+    logStatus.textContent = '正在读取检查记录…';
+    try {
+      if (!await ensureCats()) throw new Error('resolver');
+      if (!current()) return;
+      const result = await request('history', {offset});
+      if (!current()) return;
+      for (const row of result.records) appendRecord(row);
+      offset += result.records.length;
+      more.hidden = !result.more;
+      logStatus.textContent = offset ? '' : '还没有检查记录';
+    } catch (_) {
+      if (current()) {
+        logStatus.textContent = '读取失败';
+        more.hidden = false;
+      }
+    }
+    more.textContent = logStatus.textContent === '读取失败' ? '重试读取' : '查看更多';
+  }
+  history.onclick = () => {
+    if (!active() || dialog.open) return;
+    dialog.showModal();
+    loadHistory(true);
+  };
+  more.onclick = () => loadHistory(false);
+  window.addEventListener('pagehide', () => { stopped = true; stopProbe?.(); });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    stopped = false;
+    window.bridgeRecycleView(document.body.dataset.tab === 'bin');
+  });
+  window.bridgeRecycleView(document.body.dataset.tab === 'bin');
+})();

@@ -35,6 +35,7 @@ SDK = {
 RUNTIME = frozenset("""
 Reva.exe
 Reva.exe.config
+reva_update.py
 requirements.txt
 update.ps1
 update-launcher.vbs
@@ -77,6 +78,9 @@ reva/discover.py
 reva/discover_likes.py
 reva/discover_session.py
 reva/douyin_search.py
+reva/downloads.py
+reva/sync_cache.py
+reva/recycle_check.py
 reva/exclusions.py
 reva/frontend.py
 reva/ledger.py
@@ -116,9 +120,11 @@ douyin_signer/utils/xbogus_pure.py
 # User categories, accounts, generated HTML and optional capture fixtures are
 # deliberately absent. A new library has no classification rules.
 INSTALLER_FILES = RUNTIME | {"install.cmd", "install.ps1", "更新收藏.cmd"}
+UPDATE_FILES = RUNTIME | {name for name in SDK if name.endswith('.dll')}
+RELEASE = 'reva-release.json'
 FILES = tuple(sorted(INSTALLER_FILES | SDK.keys() | {
     "docs/windows-deployment.md", "douyin_signer/README.md",
-}))
+} | ({RELEASE} if (ROOT / RELEASE).is_file() else set())))
 
 LOCAL_PATH = re.compile(
     r"\b[a-z]:[\\/]+(?:users|documents and settings|10_dev|20_safe)[\\/]+"
@@ -236,6 +242,11 @@ def snapshot(root):
             raise ValueError(f"missing required file: {name}") from error
         check_file(name, data)
         files[name] = data
+    if RELEASE in files:
+        import json
+        metadata = json.loads(files[RELEASE])
+        if metadata.get('files') != {name: sha(files[name]) for name in UPDATE_FILES}:
+            raise ValueError('Stale release metadata. Run tools/sign_update.py prepare again.')
     return files
 
 

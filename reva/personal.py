@@ -1,4 +1,5 @@
 """Account-scoped personal state and portable snapshots for the manager service."""
+from datetime import datetime, time as midnight_time, timedelta
 import hashlib
 import json
 import math
@@ -126,6 +127,17 @@ def _validate_entries(items, key, timestamp, extra, repeat_id=False):
         unique = (ident, when) if repeat_id else ident
         _require(unique not in seen)
         seen.add(unique)
+
+
+def _retain_history(data):
+    if data is None or not data.get('history'):
+        return data
+    # Both boundaries are local midnights, including on days with a DST transition.
+    today = datetime.now().date()
+    start = datetime.combine(today - timedelta(days=6), midnight_time.min).timestamp()
+    end = datetime.combine(today + timedelta(days=1), midnight_time.min).timestamp()
+    history = [entry for entry in data['history'] if start <= entry['t'] < end]
+    return {**data, 'history': history} if len(history) != len(data['history']) else data
 
 
 def _encode(value):
@@ -296,7 +308,7 @@ def _snapshot(account, identity, state, originals):
         _require(raw is None or value is not None)
         files[name] = _library_file(name, value)
     return {'format': 'localbox-personal', 'version': 1, 'account': account,
-            'identity': identity, 'data': state['data'], 'files': files}
+            'identity': identity, 'data': _retain_history(state['data']), 'files': files}
 
 
 def _archive(snapshot):
@@ -347,7 +359,7 @@ def _targets(base, account, snapshot, revision):
         for name in COLLECTIONS:
             if (base / name).exists():
                 result[name], result[name + 'l'] = b'[]', b''
-    result[STATE] = _encode({'data': snapshot['data'] or {}, 'revision': revision})
+    result[STATE] = _encode({'data': _retain_history(snapshot['data']) or {}, 'revision': revision})
     return result
 
 
@@ -470,7 +482,19 @@ def dispatch(manager, method, path, payload=None):
             with operation_lock(registry.home), lock_for(state_path):
                 _recover(base, account, identity)
         if route == '/personal/load':
-            return {'ok': True, **_state(_read(state_path, MAX_SAVE_BODY + 128))}, 200
+            state = _state(_read(state_path, MAX_SAVE_BODY + 128))
+            if _retain_history(state['data']) is not state['data']:
+                # The ledger lock creates its directory, so acquire it only for a write.
+                with lock_for(state_path):
+                    if journal.exists():
+                        raise PersonalError('restore_pending', 503)
+                    state = _state(_read(state_path, MAX_SAVE_BODY + 128))
+                    data = _retain_history(state['data'])
+                    if data is not state['data']:
+                        # A save at this revision applies the same window before writing.
+                        state['data'] = data
+                        _write(state_path, _encode(state))
+            return {'ok': True, **state}, 200
         if route == '/personal/save':
             data = _personal(payload['data'])
             revision = payload['revision']
@@ -481,7 +505,7 @@ def dispatch(manager, method, path, payload=None):
                 current = _state(_read(state_path, MAX_SAVE_BODY + 128))
                 if revision != current['revision']:
                     raise PersonalError('revision_conflict', 409, revision=current['revision'])
-                _write(state_path, _encode({'data': data, 'revision': revision + 1}))
+                _write(state_path, _encode({'data': _retain_history(data), 'revision': revision + 1}))
             return {'ok': True, 'revision': revision + 1}, 200
         with operation_lock(registry.home), lock_for(state_path):
             _recover(base, account, identity)

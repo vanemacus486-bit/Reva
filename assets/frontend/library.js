@@ -9,7 +9,7 @@ const CAT_KEYS = Object.keys(CAT_META);
 const CLIP_ID = 'one';
 const CLIP_NAME = '一条收藏夹';
 function clipFolder(){ return {id: CLIP_ID, name: CLIP_NAME, order: 0, createdAt: 0}; }
-const TABS = ['fav','hot','like','bin','follow','recent','clips','localLikes']; // 1-5 保留原有数字键，6 = 最近播放，7 = 收藏夹
+const TABS = ['fav','hot','like','bin','follow','recent','clips','localLikes','downloads']; // 1-5 保留原有数字键，6 = 最近播放，7 = 收藏夹
 // 账号服务以当前页面的账号为准。旧无账号页面继续使用浏览器存储。
 const personalAccount = window.BRIDGE_ACCOUNT?.managed && window.BRIDGE_ACCOUNT.id
   ? {...window.BRIDGE_ACCOUNT} : null;
@@ -155,6 +155,8 @@ DATA.follow = [];
 DATA.recent = [];
 DATA.clips = [];
 DATA.localLikes = [];
+DATA.downloads = [];
+var libraryDownloads;
 // 账号作用域前缀：非 legacy 账号的键挂在 bridge.account.<id>.* 下（legacy 用无前缀键）
 function acctPref(id = window.BRIDGE_ACCOUNT?.id){
   return id && id !== 'legacy' ? 'bridge.account.' + id + '.' : '';
@@ -166,6 +168,33 @@ followTab.className = 'tab'; followTab.dataset.tab = 'follow';
 followTab.title = '已关注作者的本地收藏和喜欢；不抓取新作品、不关联账号关注';
 followTab.innerHTML = '关注<span id="n-follow">0</span>';
 document.getElementById('tabs').appendChild(followTab);
+
+// Runtime projections replace the source arrays and leave aweme_id/publish intact.
+let dashboardRows = {fav: DATA.fav, like: DATA.like, bin: DATA.bin};
+let dashboardStats, libraryDashboard, refreshDashboard;
+
+// Own key events before the library's capture shortcuts run. Propagation stops,
+// while the browser still handles Tab, the native select and dialog cancellation.
+let dashboardEscapeHeld = false;
+function dashboardKey(event){
+  const escape = event.key === 'Escape';
+  if (!libraryDashboard?.open){
+    if (!escape || !dashboardEscapeHeld) return;
+    if (event.type === 'keydown' && !event.repeat){ dashboardEscapeHeld = false; return; }
+  }
+  if (escape) dashboardEscapeHeld = event.type !== 'keyup';
+  event.stopImmediatePropagation();
+}
+window.addEventListener('keydown', dashboardKey, true);
+window.addEventListener('keyup', dashboardKey, true);
+window.addEventListener('blur', () => { dashboardEscapeHeld = false; });
+function dashboardBackdropWheel(event){
+  if (!libraryDashboard.open) return;
+  // Native dialogs also receive wheel events from their backdrop.
+  const {left, top, right, bottom} = libraryDashboard.getBoundingClientRect();
+  const {clientX, clientY} = event;
+  if (clientX < left || clientX >= right || clientY < top || clientY >= bottom) event.preventDefault();
+}
 
 // Reparent the original controls, including on pages generated before this layout.
 // Keeping the same nodes preserves all existing listeners, counters and dialogs.
@@ -238,7 +267,14 @@ document.getElementById('tabs').appendChild(followTab);
   discover.title = '随便刷 · 浏览抖音在线推荐';
   discover.setAttribute('aria-label', '随便刷 · 在线推荐');
   discover.innerHTML = icon('<path fill="currentColor" stroke="none" d="M6 4.7a1.6 1.6 0 0 1 2.4-1.39l12 7.3a1.63 1.63 0 0 1 0 2.78l-12 7.3A1.6 1.6 0 0 1 6 19.3z"/>') + '<span class="sidebar-label">随便刷</span>';
-  sidebar.querySelector('.sidebar-nav').append(discover, tabsBox);
+  const dashboardButton = document.createElement('button');
+  dashboardButton.id = 'dashboardBtn'; dashboardButton.type = 'button';
+  dashboardButton.title = '概览';
+  dashboardButton.setAttribute('aria-label', '概览');
+  dashboardButton.setAttribute('aria-haspopup', 'dialog');
+  dashboardButton.setAttribute('aria-controls', 'libraryDashboard');
+  dashboardButton.innerHTML = icon('<path d="M4 4v15h16M8 15v-3m5 3V7m5 8v-5"/>') + '<span class="sidebar-label">概览</span>';
+  sidebar.querySelector('.sidebar-nav').append(discover, dashboardButton, tabsBox);
   initDiscover(discover);
   const icons = {
     fav:'<path d="M6 4h12v17l-6-4-6 4z"/>',
@@ -274,6 +310,8 @@ document.getElementById('tabs').appendChild(followTab);
   tabsBox.querySelector('[data-tab="like"]').after(tabsBox.lastElementChild);
   mkTab('recent', '观看历史', 'n-recent', '按日期查看观看历史');
   mkTab('clips', CLIP_NAME, 'n-clips', '一条收藏夹：点一下收入，再点一下移出');
+  icons.downloads = '<path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/>';
+  mkTab('downloads', '本地', 'n-downloads', '查看主动下载和同步缓存的作品');
   // 「回收」移到底部（设置之上）：先持引用再移动（BR-0031），.tab 全局点击绑定挂在节点上，移动后仍生效
   const binTab = sidebar.querySelector('.tab[data-tab="bin"]');
   const bottomBox = sidebar.querySelector('.sidebar-bottom');
@@ -404,6 +442,17 @@ document.getElementById('tabs').appendChild(followTab);
   close.onclick = () => setCollapsed(narrowLibrary.matches || root.hasAttribute('data-sidebar-wide'), true, true);
   scrim.onclick = close.onclick;
   reopen.onclick = () => setCollapsed(false, true, true);
+  dashboardButton.onclick = () => {
+    if (libraryDashboard?.open) return;
+    if (!libraryDashboard) libraryDashboard = createLibraryDashboard(() => {
+      (sidebar.inert ? reopen : dashboardButton).focus({preventScroll:true});
+    });
+    refreshDashboard();
+    if (narrowLibrary.matches) setCollapsed(true, false, false);
+    libraryDashboard.showModal();
+    libraryDashboard.scrollTop = 0;
+    window.addEventListener('wheel', dashboardBackdropWheel, {capture:true, passive:false});
+  };
   sidebar.addEventListener('click', event => {
     if (narrowLibrary.matches || event.composedPath().some(el => el.matches?.('button,details,#updbox'))) return;
     close.onclick();
@@ -526,6 +575,137 @@ document.getElementById('tabs').appendChild(followTab);
 }());
 function syncTabPill(){ /* 侧栏未初始化前为 no-op，IIFE 内覆写为 placeTabPill 驱动 */ }
 
+const DASHBOARD_SOURCES = {all:'全部', fav:'仅收藏', both:'收藏且喜欢', like:'仅喜欢'};
+
+function dashboardPublishMonth(value){
+  if (typeof value !== 'string') return 0;
+  const publish = value.trim();
+  // Collectors format missing create_time as local Unix epoch (UTC or UTC+8).
+  if (publish === '1970-01-01 00:00' || publish === '1970-01-01 08:00') return 0;
+  // Both builders ship a calendar date, optionally followed by hours and minutes.
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](?:[01]\d|2[0-3]):[0-5]\d)?$/.exec(publish);
+  if (!match) return 0;
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+  if (!year || month < 1 || month > 12 || day < 1) return 0;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day <= days[month - 1] ? year * 100 + month : 0;
+}
+
+function aggregateDashboard(rows){
+  const recycled = new Set((rows.bin || []).map(row => row.aweme_id));
+  const works = new Map();
+  for (const source of ['fav', 'like']){
+    for (const row of rows[source] || []){
+      const id = row.aweme_id;
+      if (!id || row.localLike || recycled.has(id)) continue;
+      let work = works.get(id);
+      if (!work) works.set(id, work = {});
+      if (!work[source]) work[source] = dashboardPublishMonth(row.publish);
+    }
+  }
+  const totals = Object.fromEntries(Object.keys(DASHBOARD_SOURCES).map(source =>
+    [source, {count:0, unknown:0, years:new Map()}]));
+  function add(total, published){
+    total.count++;
+    if (!published){ total.unknown++; return; }
+    const year = Math.floor(published / 100);
+    let months = total.years.get(year);
+    if (!months) total.years.set(year, months = Array(12).fill(0));
+    months[published % 100 - 1]++;
+  }
+  for (const {fav, like} of works.values()){
+    const source = fav === undefined ? 'like' : like === undefined ? 'fav' : 'both';
+    const published = fav || like;
+    add(totals[source], published);
+    add(totals.all, published);
+  }
+  return totals;
+}
+
+function createLibraryDashboard(restoreFocus){
+  const dialog = document.createElement('dialog');
+  dialog.id = 'libraryDashboard';
+  dialog.setAttribute('aria-labelledby', 'dashboardTitle');
+  dialog.innerHTML = '<header class="dashboard-header"><h2 id="dashboardTitle">概览</h2>' +
+    '<button type="button" class="dashboard-close" autofocus>关闭</button></header>' +
+    '<div class="dashboard-content"><section aria-labelledby="dashboardSources"><h3 id="dashboardSources">作品来源</h3>' +
+    '<div class="dashboard-share" aria-hidden="true"></div>' +
+    '<div class="dashboard-sources" role="group" aria-labelledby="dashboardSources"></div></section>' +
+    '<section aria-labelledby="dashboardMonths"><div class="dashboard-month-head"><h3 id="dashboardMonths">作品发布月份</h3>' +
+    '<select data-year aria-label="发布年份"></select></div>' +
+    '<ol class="dashboard-months"></ol><p class="dashboard-unknown">发布日期未知 <span data-unknown></span></p></section></div>';
+  const close = dialog.querySelector('.dashboard-close');
+  const shares = dialog.querySelector('.dashboard-share');
+  const sourceGroup = dialog.querySelector('.dashboard-sources');
+  const year = dialog.querySelector('[data-year]');
+  const chart = dialog.querySelector('.dashboard-months');
+  const unknown = dialog.querySelector('[data-unknown]');
+  let source = 'all';
+  const controls = Object.entries(DASHBOARD_SOURCES).map(([key, label]) => {
+    const button = document.createElement('button');
+    button.type = 'button'; button.dataset.source = key;
+    const name = document.createElement('span'); name.textContent = label;
+    const count = document.createElement('b');
+    button.append(name, count);
+    button.onclick = () => { source = key; refreshDashboard(); };
+    sourceGroup.append(button);
+    const share = key === 'all' ? null : document.createElement('span');
+    if (share){
+      share.dataset.segment = key;
+      shares.append(share);
+    }
+    return {key, button, count, share};
+  });
+  const columns = Array.from({length:12}, (_, index) => {
+    const item = document.createElement('li');
+    item.dataset.month = index + 1;
+    item.innerHTML = '<span class="dashboard-month-label">' + (index + 1) + '月</span>' +
+      '<span class="dashboard-month-count"></span><span class="dashboard-month-track" aria-hidden="true"></span>';
+    chart.append(item);
+    return {item, count:item.querySelector('.dashboard-month-count')};
+  });
+  function paintMonths(){
+    const months = dashboardStats[source].years.get(Number(year.value));
+    const peak = months ? Math.max(1, ...months) : 1;
+    columns.forEach(({item, count}, index) => {
+      const value = months?.[index] || 0;
+      item.dataset.count = count.textContent = value;
+      item.style.setProperty('--month-fill', (100 * value / peak) + '%');
+    });
+  }
+  year.onchange = paintMonths;
+  refreshDashboard = () => {
+    dashboardStats ||= aggregateDashboard(dashboardRows);
+    const current = dashboardStats[source];
+    for (const {key, button, count, share} of controls){
+      const value = dashboardStats[key].count;
+      button.setAttribute('aria-pressed', String(key === source));
+      button.dataset.count = count.textContent = value;
+      if (share) share.style.flexGrow = value;
+    }
+    const years = [...current.years.keys()].sort((a, b) => b - a).map(String);
+    const selected = year.value;
+    const values = years.length ? years : [''];
+    if (values.join(',') !== Array.from(year.options, option => option.value).join(',') || !year.options.length){
+      year.replaceChildren(...values.map(value => new Option(value || '无年份', value)));
+    }
+    year.value = years.includes(selected) ? selected : values[0];
+    if (!years.length && document.activeElement === year) close.focus({preventScroll:true});
+    year.disabled = !years.length;
+    unknown.dataset.count = unknown.textContent = current.unknown;
+    paintMonths();
+  };
+  close.onclick = () => dialog.close();
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    window.removeEventListener('wheel', dashboardBackdropWheel, true);
+    restoreFocus();
+  });
+  document.body.append(dialog);
+  return dialog;
+}
+
 // 推荐只提供队列，播放、预载、评论和全屏均复用资料库播放器。
 const discoverSaved = new Map();
 const discoverKey = acctPref() + 'reva.discover.metadata';
@@ -626,8 +806,8 @@ function initDiscoverLikes(player, account, owner){
     heart.hidden = !discoverFeed?.byId.has(id) || !!authorMode;
     const on = localLikes.has(id);
     heart.setAttribute('aria-pressed', String(on));
-    heart.title = (on ? '取消本地点赞' : '本地点赞') + '（L 或双击视频）';
-    heart.setAttribute('aria-label', heart.title);
+    if (window.revaShortcuts) window.revaShortcuts.paintDiscoveryKeys();
+    else heart.setAttribute('aria-label', on ? '取消本地点赞' : '本地点赞');
     heart.disabled = busy.has(id);
     mix.checked = mixLocalLikes;
     mix.disabled = !localLikesReady || busy.has('mix');
@@ -855,10 +1035,7 @@ function initDiscover(entry){
     if (discoverFeed || player.classList.contains('on')) return;
     discoverFeed = newFeed();
     player.classList.add('discover-active','discover-wait');
-    const roam = player.querySelector('[data-mode="roam"]');
-    const roamTitle = roam.title;
-    roam.removeAttribute('aria-keyshortcuts');
-    roam.title = MODE_TIP.roam;
+    window.revaShortcuts?.paintDiscoveryKeys();
     waitingForFeed();
     entry.focus({preventScroll:true});
     openLibraryQueue(null, discoverFeed.rows, '随便刷');
@@ -868,8 +1045,7 @@ function initDiscover(entry){
       discoverFeed = null;
       panel.hidden = true; login.remove();
       player.classList.remove('discover-active','discover-wait');
-      roam.title = roamTitle;
-      roam.setAttribute('aria-keyshortcuts','L');
+      window.revaShortcuts?.paintDiscoveryKeys();
     }, {once:true});
     request('first');
   };
@@ -961,7 +1137,7 @@ function placeWhere(){
 
 // Keep concise help in existing generated pages without replacing their shell or controls.
 (function initConciseCopy(){
-  const sections = [["外观",["切换后立即生效，自动记住选择。"]],["每行视频数",["<b>4 列</b>看细节，<b>8 列</b>快速浏览；「默认」随窗口调整。窄于 680px 时固定为 4 列。"]],["这一页",["切换标签会保留各自的浏览位置和筛选，手动刷新会重置。<b>主题、列数、音量和旋转记忆会保留。</b>"]],["播放方式",["点封面或标题即可<b>页内播放</b>。播放服务未连接时，使用抖音官方播放器。","官方播放器需点画面开始播放；快捷键失效时，点右侧信息栏或按 <kbd>Tab</kbd> 移回焦点。","点画面暂停或继续；进度、音量和换条在右栏。图集和实况会自动播放动图与配乐。","<b>顺序</b>：从新到旧，跨批次、季度和年份连续播放。<b>单条循环</b>：重复当前作品。搜索时仅播放筛选结果。","<b>漫游</b>：在当前库中随机播放，一轮内不重复。搜索时限于筛选结果；上一条返回刚看过的作品。","右栏可打开抖音原页或复制链接；点文案、标签可复制。"]],["放不出来的怎么办",["加载失败会尝试跳过，连续失败时暂停。可点<b>「重试这一条」</b>，或检查服务和登录状态。"]],["时间导航与批次",["按<b>年份 → 季度 → 批次</b>定位，顺序从新到旧。<b>1/4</b> 表示本季第 1 批，共 4 批。"]],["回收站（<kbd>4</kbd>）",["播放查询确认已删除或转私密的作品会自动归档，重建后从本地收藏与喜欢中移出。","<b>仅供查看，暂不支持恢复。</b>点卡片可打开抖音原页。"]],["更新库 / 全量重扫",["<b>更新库</b>：后台增量同步喜欢与收藏，只添加新内容。","<b>全量重扫</b>：完整扫描收藏，移出已取消的收藏；喜欢仍为增量。写库前自动备份，扫描不完整或数量异常时改为只增不减。","侧栏显示进度，完成后自动刷新；播放或查看设置时延后刷新。"]],["已移出（分类）",["点<b>「移出」</b>或按 <kbd>X</kbd> 移出单条；点<b>「移出作者」</b>批量移出当前分类中的作品。<b>收藏与喜欢不受影响。</b>可在下方恢复。"]]];
+  const sections = [["外观",["切换后立即生效，自动记住选择。"]],["每行视频数",["<b>4 列</b>看细节，<b>8 列</b>快速浏览；「默认」随窗口调整。窄于 680px 时固定为 4 列。"]],["这一页",["切换标签会保留各自的浏览位置和筛选，手动刷新会重置。<b>主题、列数、音量和旋转记忆会保留。</b>"]],["播放方式",["点封面或标题即可<b>页内播放</b>。播放服务未连接时，使用抖音官方播放器。","官方播放器需点画面开始播放；快捷键失效时，点右侧信息栏或按 <kbd>Tab</kbd> 移回焦点。","点画面暂停或继续；进度、音量和换条在右栏。图集和实况会自动播放动图与配乐。","<b>顺序</b>：从新到旧，跨批次、季度和年份连续播放。<b>单条循环</b>：重复当前作品。搜索时仅播放筛选结果。","<b>漫游</b>：在当前库中随机播放，一轮内不重复。搜索时限于筛选结果；上一条返回刚看过的作品。","右栏可打开抖音原页或复制链接；点文案、标签可复制。"]],["放不出来的怎么办",["加载失败会尝试跳过，连续失败时暂停。可点<b>「重试这一条」</b>，或检查服务和登录状态。"]],["时间导航与批次",["按<b>年份 → 季度 → 批次</b>定位，顺序从新到旧。<b>1/4</b> 表示本季第 1 批，共 4 批。"]],["回收站（<kbd>4</kbd>）",["播放查询确认已删除或转私密的作品会自动归档，重建后从本地收藏与喜欢中移出。","点「检查恢复」后，确认可播放的自动归档视频会回到原收藏或喜欢，结果可在「检查记录」查看。点卡片可打开抖音原页。"]],["更新库 / 全量重扫",["<b>更新库</b>：后台增量同步喜欢与收藏，只添加新内容。","<b>全量重扫</b>：完整扫描收藏，移出已取消的收藏；喜欢仍为增量。写库前自动备份，扫描不完整或数量异常时改为只增不减。","侧栏显示进度，完成后自动刷新；播放或查看设置时延后刷新。"]],["已移出（分类）",["点<b>「移出」</b>或按 <kbd>X</kbd> 移出单条；点<b>「移出作者」</b>批量移出当前分类中的作品。<b>收藏与喜欢不受影响。</b>可在下方恢复。"]]];
   document.querySelectorAll('#set .sec').forEach(section=>{
     const heading=section.querySelector('h3');
     const entry=heading&&sections.find(([label])=>heading.innerHTML===label);
@@ -986,7 +1162,7 @@ function placeWhere(){
 })();
 
 const CatLabel = '分类';
-const LABEL = {fav:'收藏', hot:CatLabel, like:'喜欢', bin:'回收站', follow:'关注', recent:'观看历史', clips:CLIP_NAME, localLikes:'列表'};
+const LABEL = {fav:'收藏', hot:CatLabel, like:'喜欢', bin:'回收站', follow:'关注', recent:'观看历史', clips:CLIP_NAME, localLikes:'列表', downloads:'本地'};
 let catKey = CAT_KEYS[0] || null;
 const EMPTY_CATEGORY = '_empty_category';
 const PROTOCOL = __PROTOCOL__;
@@ -1050,6 +1226,7 @@ ST.follow = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null
 ST.recent = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
 ST.clips = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
 ST.localLikes = {...ST.clips};
+ST.downloads = {...ST.clips};
 let tab = 'fav';
 const SEARCH_CAP = 300;   // 命中上万条时一次渲染会卡死，只展示前 N 条
 
@@ -1199,7 +1376,7 @@ function hi(s, q){ return LibrarySearch.highlight(s, q, esc); }
 function playerURL(id){ return 'https://open.douyin.com/player/video?vid=' + id + '&autoplay=1'; }
 function fmtDur(sec){ const s = Math.max(0, Math.round(sec || 0));
   return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
-function openDouyin(id){ if (discoverFeed || organizeQueue?.search) return; const d = itemOf(id); if (d) window.open(d.url, '_blank', 'noopener'); }
+function openDouyin(id){ if (discoverFeed || organizeQueue?.search || tab === 'downloads') return; const d = itemOf(id); if (d) window.open(d.url, '_blank', 'noopener'); }
 let playId = null;
 const playBox = document.getElementById('play');
 // 贯通视图的播放池 = 当前视图全部批次按展示顺序拼起来（页面上就是这一条长河）。
@@ -1280,7 +1457,14 @@ function setAdvancedSearch(patch, resetDuration){
   state.advancedSearch = {...previous, ...patch};
   refreshSearchFilters();
 }
-function playable(d){ return d && !badIds.has(d.aweme_id) && !isSoftBad(d.aweme_id); }    // 已标记放不出来的，一律跳过
+function binMedia(id){
+  return tab === 'bin' ? libraryDownloads?.media(id) : null;
+}
+function playable(d){
+  if (tab === 'bin') return !!(d && binMedia(d.aweme_id));
+  if (tab === 'downloads') return !!(d && libraryDownloads?.media(d.aweme_id));
+  return d && !badIds.has(d.aweme_id) && !isSoftBad(d.aweme_id);
+}
 
 // ---------------- 作者模式（2026-11-06）----------------
 // 点播放层右栏的作者行 → 播放池临时换成「同一个 author_uid 的全部库内作品」，再点一下 / Esc 退回。
@@ -1294,7 +1478,10 @@ const ANYIDX = {};            // 全库 id -> 条目：作者池横跨收藏/喜
 for (const _at of ['fav', 'like', 'hot', 'bin'])
   for (const _ad of (DATA[_at] || [])) if (!ANYIDX[_ad.aweme_id]) ANYIDX[_ad.aweme_id] = _ad;
 function profileRow(id){ return authorMode ? (authorMode.online && authorMode.profile?.get(id)) : organizeQueue?.profile?.get(id); }
-function itemOf(id){ return authorMode?.byId[id] || profileRow(id) || discoverFeed?.byId.get(id) || IDX[viewKey()][id] || ANYIDX[id]; }
+function itemOf(id){
+  if (tab === 'downloads') return libraryDownloads?.row(id);
+  return authorMode?.byId[id] || profileRow(id) || discoverFeed?.byId.get(id) || IDX[viewKey()][id] || ANYIDX[id];
+}
 function authKey(d){ return (d && d.author_uid) ? String(d.author_uid) : ''; }
 function authorPool(uid){
   if (AUTH_CACHE[uid]) return AUTH_CACHE[uid];
@@ -1413,13 +1600,19 @@ function historyDay(t){
   if (!(t > 0) || !Number.isFinite(+d)) return '时间未知';
   return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
 }
+function historyMidnight(offset, now = new Date()){
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+}
 function normalizeHistory(raw){
+  const now = new Date();
+  const start = historyMidnight(-6, now) / 1000, end = historyMidnight(1, now) / 1000;
   const days = new Map();
   const out = [];
-  const entries = Array.isArray(raw) ? raw.filter(e => e && typeof e.id === 'string' && e.id) : [];
-  entries.sort((a, b) => (Number(b.t) || 0) - (Number(a.t) || 0));
+  const entries = Array.isArray(raw) ? raw.filter(e => e && typeof e.id === 'string' && e.id
+    && Number(e.t) >= start && Number(e.t) < end) : [];
+  entries.sort((a, b) => Number(b.t) - Number(a.t));
   for (const e of entries){
-    const t = Number(e.t) || 0, day = historyDay(t);
+    const t = Number(e.t), day = historyDay(t);
     if (!days.has(day)) days.set(day, new Set());
     const seen = days.get(day);
     if (seen.has(e.id)) continue;
@@ -1430,13 +1623,22 @@ function normalizeHistory(raw){
 }
 function readRecent(){
   if (personalAccount) return normalizeHistory(personalData.history);
-  try { return normalizeHistory(JSON.parse(localStorage.getItem(recentKey()) || '[]')); }
+  const key = recentKey();
+  let raw;
+  try { raw = JSON.parse(localStorage.getItem(key) || '[]'); }
   catch(e){ return []; }
+  const history = normalizeHistory(raw);
+  if (Array.isArray(raw) && history.length < raw.length){
+    try { localStorage.setItem(key, JSON.stringify(history)); }
+    catch(e){ /* The retained rows still work when storage is read-only. */ }
+  }
+  return history;
 }
 function editHistory(update){
-  if (personalAccount) changePersonalField('history', value => update(Array.isArray(value) ? value : []));
+  const change = value => normalizeHistory(update(normalizeHistory(value)));
+  if (personalAccount) changePersonalField('history', change);
   else {
-    try { localStorage.setItem(recentKey(), JSON.stringify(update(readRecent()))); }
+    try { localStorage.setItem(recentKey(), JSON.stringify(change(readRecent()))); }
     catch(e){ toast('观看历史未保存，请检查本地存储。'); return; }
   }
   updateRecent();
@@ -1776,6 +1978,22 @@ function initRecentControls(){
       if (personalEditAllowed()) editHistory(() => []);
     });
   };
+  let midnight = historyMidnight(0), timer;
+  const refreshDate = () => {
+    clearTimeout(timer);
+    const now = new Date();
+    const today = historyMidnight(0, now);
+    timer = setTimeout(refreshDate, historyMidnight(1, now) - now);
+    if (today === midnight) return;
+    midnight = today;
+    const history = personalData.history;
+    if (personalReady && Array.isArray(history) && normalizeHistory(history).length < history.length)
+      changePersonalField('history', normalizeHistory);
+    updateRecent();
+  };
+  refreshDate();
+  window.addEventListener('focus', refreshDate);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshDate(); });
 }
 function updateRecent(){
   const previous = watchedIds;
@@ -1874,6 +2092,7 @@ function paintModeSeg(){
   });
 }
 function openAuthorMode(profile = null, selected = null, online = true){
+  if (tab === 'downloads') return;
   const d = profile?.get(selected) || itemOf(playId); if (!d) return;
   const uid = authKey(d);
   const pool = profile ? {list:[...profile.values()], byId:Object.fromEntries(profile)} :
@@ -1924,7 +2143,7 @@ document.getElementById('plmeta').onclick = function(){
   if (authorMode?.profile) returnFromProfile();
   else if (authorMode) exitAuthorMode(); else openAuthorMode();
 };
-function batchItems(b){ const x = BATCHES[viewKey()][b]; return (x && x.items) ? x.items : []; }
+function batchItems(b){ const x = (BATCHES[viewKey()] || [])[b]; return (x && x.items) ? x.items : []; }
 function firstIdOf(b){
   const it = batchItems(b);
   for (const d of it) if (playable(d)) return d.aweme_id;
@@ -2103,7 +2322,7 @@ let plogSong = 0;                    // 本会话累计打点数（只做统计�
 let plogRing = [];                   // 最近 20 条打点，F9 自诊面板直接显示
 let plogWinT = 0, plogWinN = 0;      // 限速窗口：每 60 秒最多 600 条
 function _plog(ev, extra) {
-  if (organizeQueue?.search) return;
+  if (organizeQueue?.search || tab === 'bin' || tab === 'downloads') return;
   try {
     plogSong++;
     plogRing.push(ev + (extra && extra.err ? ':' + extra.err : ''));
@@ -2240,6 +2459,9 @@ function retryBox(){
 }
 function clearRetry(){ const b = document.getElementById('plretry'); if (b) b.remove(); }
 function renderRetry(id, canNext){
+  paintRetryButtons(id, canNext);
+}
+function paintRetryButtons(id, canNext, local = tab === 'downloads'){
   const box = retryBox(); if (!box) return;
   box.textContent = '';
   const mk = (txt, fn, title) => {
@@ -2248,8 +2470,10 @@ function renderRetry(id, canNext){
     x.onclick = fn; box.appendChild(x);
   };
   mk('重试这一条', () => {
-    badIds.delete(id); softBad.delete(id); skipRun = 0; clearRetry(); openPlay(id);
-  }, '把这条从「放不出来」名单里去掉，重新取一次直链');
+    if (!local){ badIds.delete(id); softBad.delete(id); skipRun = 0; }
+    if (tab === 'bin' && !binMedia(id)) return;
+    clearRetry(); openPlay(id);
+  }, local ? '重新打开本地文件' : '把这条从「放不出来」名单里去掉，重新取一次直链');
   if (canNext) mk('继续下一条', () => {
     skipRun = 0; clearRetry(); gotoPlay(nextForPlay(id));
   }, '跳过这条接着往下（漫游 = 再随机抽一条）');
@@ -2259,7 +2483,12 @@ function renderRetry(id, canNext){
 // retryId：传了就在状态行下面给出「重试 / 继续」两个按钮。
 function setBad(t, retryId){
   statBase = ''; setStatus(t);
-  if (retryId) renderRetry(retryId, !!nextForPlay(retryId));
+  if (retryId){
+    const canNext = !!nextForPlay(retryId);
+    // 本地重试不走 playback-tools.js 的在线重试钩子。
+    if (tab === 'bin') paintRetryButtons(retryId, canNext, true);
+    else renderRetry(retryId, canNext);
+  }
 }
 // 占位文案（#ph）的总开关。它曾经是**一直显形**的，靠 <video> 盖住；于是每次切条的空档都会
 // 露出「正在载入抖音播放器…」两行（用户 2026-10-14：「很丑，每次加载下一条都看到」）。
@@ -2487,6 +2716,7 @@ function showVideo(j, id){
     if (!isCurrentVideo()) return;
     const code = v.error && v.error.code;
     cancelWatchdog(v);
+    if (tab === 'bin') { onBadVideo(id, code); return; }
     // 2 = 网络中断 · 4 = 源不支持 / 取不到（签名刚过期、镜像刚挂）。两种都先重试，别冤枉一条好视频。
     // 2026-11-06 改法：code 4 光把 src 拆了重设**同一条链**没用（同一条 403 还是 403）——
     // 旧逻辑注定二次失败后把这条**永久**标进 badIds，刷得越久误杀越多（用户报「刷太久视频
@@ -2536,7 +2766,7 @@ function showVideo(j, id){
     onBadVideo(id, code, typeof code === 'number');
   };
   // handler 全部挂好，现在才真正设源（顺序见上面的注释）。
-  if (v.dataset.aid !== id) { v.dataset.aid = id; v.src = j.url; delete v.dataset.retried; delete v.dataset.stallAt; v.dataset.try = '0'; }
+  if (v.dataset.aid !== id || (tab === 'bin' && v.src !== j.url)) { v.dataset.aid = id; v.src = j.url; delete v.dataset.retried; delete v.dataset.stallAt; v.dataset.try = '0'; }
   // 用户要求：文件坏了 / 放不出来就别卡在那儿，**连坏画面都不要露** —— 所以先藏着，
   // 真拿到画面（loadeddata）或已经在播（预载好的那条）才显示；报错就直接跳过。
   if (v.readyState < 2) v.style.visibility = 'hidden';
@@ -2583,6 +2813,7 @@ function armWatchdog(v, id){
     if (cur.readyState >= 2 || cur.currentTime > 0.5) return;
     if (cur.paused && cur.ended) return;
     if (cur.readyState >= 2) return;
+    if (tab === 'bin') { onBadVideo(id, 'stuck'); return; }
     setStat('画面卡住了，正在重新取直链…');
     _plog('stuck_recover', { id: id, rs: cur.readyState, pos: cur.currentTime });
     // 走一遍完整重开：重新 resolve（fresh）+ 重建 <video>。onBadVideo 的软名单让这条 90 秒后可再试。
@@ -3051,6 +3282,7 @@ function imgLiveAuto(){
   if (autoplay) v.play().catch(() => {});
 }
 function onBadImage(id){
+  if (tab === 'bin' || tab === 'downloads') { setBad('本地图文无法读取，请重试。', id); return; }
   // 图取不到 = 镜像挂了 / 签名过期 —— **临时**的（本地封面才真正是永久源），走 softBad，
   // 90 秒后自动可再试，别再像旧逻辑那样把「签名过期」当「这条没了」永久杀掉（刷太久池子被掏空的另一半来源）。
   markSoftBad(id); skipRun++;
@@ -3123,6 +3355,12 @@ function primeSelf(){
 //     重新 resolve 一次拿新链大概率就好。进 softBad（90 秒复活），**不进 badIds** —— 旧逻辑
 //     把它们永久标死，刷得越久误杀越多，池子被掏空后整批都「放不出来」，只能刷新救。
 function onBadVideo(id, code, isTransient){
+  if (tab === 'bin' || tab === 'downloads'){
+    clearScreen();
+    hideCtlBar();
+    setBad('本地视频无法播放，请重试。', id);
+    return;
+  }
   if (isTransient) markSoftBad(id); else markBad(id);
   skipRun++;
   const v = screenBox().querySelector('video.vp:not(.vplive)');
@@ -3189,6 +3427,8 @@ function setMode(m){
 // fresh=1 时带上服务端「跳过本地 25 分钟缓存、重新取一遍直链」：直链签名会过期，
 // media4 之后重取必须拿**新签名**的链，命中旧缓存等于拿同一条坏链再撞一次白试。
 function resolveUrl(id, fresh){
+  if (tab === 'bin') return Promise.resolve(binMedia(id));
+  if (tab === 'downloads') return Promise.resolve(libraryDownloads?.media(id));
   const media = discoverFeed?.media.get(id);
   if (!fresh && media && media.cache_expires_at > Date.now()/1000 + 5) return Promise.resolve(media);
   const qs = 'aweme_id=' + encodeURIComponent(id) + (fresh ? '&fresh=1' : '') + '&t=' + Date.now();
@@ -3315,7 +3555,8 @@ function ensurePreload(id){
   setStat(roamTag() + '正在预载…');
   const wait = [];
   for (const jb of jobs) {
-    wait.push(resolveUrl(jb.want).then(j => {
+    const media = tab === 'bin' ? Promise.resolve(binMedia(jb.want)) : resolveUrl(jb.want);
+    wait.push(media.then(j => {
       // 关闭、重开同一条、清理或重启预载后，旧响应一律作废
       if (!isCurrent()) return;
       if (!j || !j.ok) {
@@ -3366,6 +3607,14 @@ function playMedia(id, d){
   const feNow = document.fullscreenElement;
   if (!(feNow && feNow.tagName === 'VIDEO' && screenBox().contains(feNow))) clearScreen();
   hideCtlBar();
+  if (tab === 'bin' || tab === 'downloads'){
+    const media = libraryDownloads?.media(id);
+    if (!media) { setBad('本地文件不可用，请刷新下载列表。', id); return; }
+    setStatus('正在打开本地文件…');
+    if (['album','image','live'].includes(media.kind)) showImages(media, id);
+    else showVideo(media, id);
+    return;
+  }
   setStatus('正在取直链…');
   // 2026-11-06 加 `fresh` 重载：软坏名单里的条目再播时**跳过 25 分钟本地缓存**重取一遍直链
   // （签名可能已过期，拿缓存里的旧链等于原样再撞一次 403 白试）。
@@ -3862,6 +4111,7 @@ function saveWatchProgress(force, ended = false){
 function openPlay(id, fullscreen = false){
   const waiting = !!discoverFeed && id === null;
   const d = itemOf(id); if (!d && !waiting) return;
+  if ((tab === 'bin' || tab === 'downloads') && !playable(d)) return;
   const opening = !playBox.classList.contains('on');
   if (opening){
     removePlayExitCover(playExitCover);
@@ -3888,7 +4138,7 @@ function openPlay(id, fullscreen = false){
     enterPlayerFullscreen();
     return;
   }
-  watchSession = organizeQueue?.search ? null : {id};
+  watchSession = tab === 'bin' || organizeQueue?.search ? null : {id};
   closeClipPicker(!opening);
   tOpen = (typeof performance !== 'undefined' ? performance.now() : Date.now());  // 打点起点
   playId = id; if (!discoverFeed && !organizeQueue?.search) ST[tab].focus = id;
@@ -3905,6 +4155,7 @@ function openPlay(id, fullscreen = false){
     // Request before any resolver or media promise loses the library gesture.
     if (fullscreen) enterPlayerFullscreen();
   }
+  libraryDownloads?.paintPlayer(d);
   playMedia(id, d);                // 直链优先（一点就播），拿不到才退回官方 iframe
   document.getElementById('pltag').textContent = organizeQueue?.search && !authorMode ? organizeQueue.title : profileRow(id) ? '个人主页' : organizeQueue ? organizeQueue.title : LABEL[tab];
   document.getElementById('plexc').hidden = (tab !== 'hot') || !!authorMode || !!organizeQueue;   // 作者模式只读，不露移出
@@ -3943,6 +4194,7 @@ document.getElementById('plopen').onclick = () => openDouyin(id);
   // 网格里的高亮跟着走（关掉时一眼看见看到哪条了）—— 只改 class：
   // 顺序 / 漫游播放时每换一条都会走到这儿，避免整批重建
   paintFocus();
+  if (tab === 'bin' && ctrlComments?.getAttribute('aria-expanded') === 'true') ctrlComments.click();
   document.dispatchEvent(new CustomEvent('bridge:playchange', {detail:{id:String(id)}}));
 }
 let playExitCover = null, playExitTimer = 0;
@@ -3978,7 +4230,6 @@ function closePlay(nativeFullscreenExit = false, afterRestore = null){
   fullscreenPlayerElement = null;
   saveWatchProgress(true);
   watchSession = null;
-  playSpaceDown = false;
   dropAuthorMode();                 // 关播放层 = 也离开作者模式（只还原状态，不重开那条）
   playToken++;                     // 关闭后晚到的解析响应不得重建画面
   playId = null;
@@ -4147,8 +4398,9 @@ function paintVol(){
   const b = document.getElementById('plmute');
   if (b) {
     b.dataset.state = (volMuted || volLevel === 0) ? 'mute' : 'vol';
-    b.title = volMuted ? '取消静音（Shift+M）' : '静音（Shift+M）';
-    b.setAttribute('aria-label', b.title);
+    const label = volMuted ? '取消静音' : '静音';
+    b.title = window.revaShortcuts?.tip('mute', label) ?? label + '（Shift+M）';
+    b.setAttribute('aria-label', label);
     b.setAttribute('aria-pressed', volMuted ? 'true' : 'false');
   }
 }
@@ -4286,9 +4538,11 @@ function startCtlSeek(e){
   window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
 }
 function openVideo(id){
-  // 回收站里的都是**已经确认放不出来**的（解析服务判的 gone，才会被记进去）——再走页内播放
-  // 只会空转一次再跳到下一条，反而干扰。那一栏点卡片直接去抖音原页，让你自己确认还在不在。
-  if (tab === 'bin') { openDouyin(id); return; }
+  if (tab === 'bin'){
+    if (binMedia(id)) openPlay(id, true);
+    else openDouyin(id);
+    return;
+  }
   if ((IDX[viewKey()] || {})[id] && IDX[viewKey()][id].dead) return;   // 失效条目：放不出来，别白试
   openPlay(id, true);
 }
@@ -4317,6 +4571,7 @@ function focusFirst(){
   ST[tab].focus = first ? first.aweme_id : null;
 }
 function catState(k){
+  if (!k) return {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
   if (!CAT_ST[k]) CAT_ST[k] = {batch:0, focus:null, q:'', duration:'all', spage:0, sy:0, sort:null};
   return CAT_ST[k];
 }
@@ -4346,8 +4601,9 @@ function syncFocusForView(){
 }
 function setTab(t, scroll=true){
   searchScopes?.leave();
-  if (!DATA[t]) return;
+  if (!DATA[t] && t !== 'hot') return;
   if (t === tab){
+    if (t === 'downloads') libraryDownloads?.refresh();
     // 点当前标签：旧行为（先渲染再回顶）保持不变
     flushSearchRender();
     if (scroll) window.scrollTo({top:0});
@@ -4359,6 +4615,7 @@ function setTab(t, scroll=true){
   if (tab === 'hot') ST.hot = catState(catKey);
   saveScrollState(tab, ST[tab]);
   tab = t;
+  libraryDownloads?.onTab();
   // 回到分类 tab：把 ST.hot 换回当前子分类那套状态
   if (t === 'hot') ST.hot = catState(catKey);
   // 收藏夹 tab：在夹子里时 ST.clips 就是那个夹子的状态（同 ST.hot ↔ CAT_ST 的套路）
@@ -4909,6 +5166,8 @@ function render(restoreFeed=false){
   cancelSearchRender();
   closePos();
   document.body.dataset.tab = tab;
+  window.bridgeRecycleView?.(tab === 'bin');
+  libraryDownloads?.paint();
   document.getElementById('localLikesOption').hidden = tab !== 'localLikes';
   document.getElementById('viewTitle').textContent = ({fav:'收藏',hot:'筛选',like:'喜欢',bin:'回收',follow:'关注',recent:'观看历史',clips:'收藏夹'})[tab] || LABEL[tab];
   paintRecentControls();
@@ -4971,8 +5230,11 @@ function render(restoreFeed=false){
   const nb = document.getElementById('newer'), ob = document.getElementById('older');
   nb.disabled = sBusy || (ST[tab].batch === 0);
   ob.disabled = sBusy || (ST[tab].batch >= BATCHES[viewKey()].length-1);
-  nb.title = sBusy ? '清除搜索和时长筛选后可换批' : '更新的一批（[）';
-  ob.title = sBusy ? '清除搜索和时长筛选后可换批' : '更早的一批（]）';
+  if (window.revaShortcuts) window.revaShortcuts.paintBatchKeys(sBusy);
+  else {
+    nb.title = sBusy ? '清除搜索和时长筛选后可换批' : '更新的一批（[）';
+    ob.title = sBusy ? '清除搜索和时长筛选后可换批' : '更早的一批（]）';
+  }
   document.getElementById('spager').style.display = filtering && total > SEARCH_CAP ? 'flex' : 'none';
   document.getElementById('resultCount').textContent = total ? '找到 ' + total + ' 条' : '';
   posBtnEl.title = document.getElementById('where').textContent;
@@ -5018,7 +5280,7 @@ function render(restoreFeed=false){
                : (tab === 'recent' ? (personalAccount && !personalReady ? '个人数据尚未载入' : '暂无观看记录')
                   : (tab === 'clips' ? '一条收藏夹还是空的<em class="esub">右键点作品，或在播放器里点收藏。</em>'
                      : emptyLibrary())))));
-    const emptyMessage = tab === 'localLikes' && !filtering ? (localLikesReady ? '还没有本地点赞<em class="esub">在随便刷里点爱心、按 L 或双击视频。</em>' : '正在读取本地点赞…') : tab === 'follow' && !filtering && !DATA.follow.length
+    const emptyMessage = tab === 'downloads' && !filtering ? '暂无本地作品' : tab === 'localLikes' && !filtering ? (localLikesReady ? '还没有本地点赞<em class="esub">在随便刷里点爱心或双击视频。</em>' : '正在读取本地点赞…') : tab === 'follow' && !filtering && !DATA.follow.length
       ? (following.size ? '已关注作者暂时没有本地作品' : '还没有关注作者') +
         '<em class="esub">在播放器里关注作者，就能在这里看他们的本地作品。</em>'
       : message;
@@ -5036,8 +5298,9 @@ function render(restoreFeed=false){
 // Only the current grid is retained, so switching through the library cannot grow a DOM cache.
 const cardState = new WeakMap();
 function cardSignature(d){
-  const s = [!!d.dead, d.desc,d.author,d.author_uid,d.cover,d.tag,d.q,d.dur,d.publish,d.digg,
+  const s = [!!d.dead, d.downloadState, d.downloadError, d.bytes, d.desc,d.author,d.author_uid,d.cover,d.tag,d.q,d.dur,d.publish,d.digg,
              d.window,d.sources,!!d.localLike,following.has(authKey(d)),resumePosition(d.aweme_id),personalData.progress?.[d.aweme_id]?.duration];
+  if (tab === 'bin') s.push(!!binMedia(d.aweme_id));
   const hit = d.hit;
   if (Array.isArray(hit)) hit.forEach(t => s.push(t));
   return s.join('\u241f');
@@ -5419,7 +5682,8 @@ function paintWhere(){
   }
   const nb = document.getElementById('newer'), ob = document.getElementById('older');
   nb.disabled = k === 0; ob.disabled = k >= batches.length - 1;
-  nb.title = '上批（[）'; ob.title = '下批（]）';
+  if (window.revaShortcuts) window.revaShortcuts.paintBatchKeys(searching());
+  else { nb.title = '上批（[）'; ob.title = '下批（]）'; }
   posBtnEl.disabled = false;
   const sp = document.getElementById('spager'); if (sp) sp.style.display = 'none';
 }
@@ -5450,10 +5714,7 @@ function feedSync(){
   const g = document.getElementById('grid');
   const batches = BATCHES[viewKey()];
   const vh = window.innerHeight;
-  if (refreshScroll){
-    for (const sec of feedSecs.values()) updateFeedWindow(sec);
-    return;
-  }
+  if (refreshScroll) return; // 动画逐帧维护自己的挂载窗口，避免同时改变滚动几何。
   if (Date.now() < feedLock){ paintWhere(); return; }
   if (!feedSecs.size){ feedMount(g, ST[tab].batch, ST[tab].batch); return; }
   // 跳转后的头几帧不重算「当前批」：挂载 / 卸载会让上方高度变化，
@@ -5490,7 +5751,7 @@ function feedScrollTop(anchor, k, sticky){
 function feedSettle(sec, k, sticky){
   let frames = 0;
   const step = () => {
-    if (frames++ > 8 || ST[tab].batch !== k || !sec.isConnected) return;
+    if (refreshScroll || frames++ > 8 || ST[tab].batch !== k || !sec.isConnected) return;
     const head = sec.querySelector('.bsec-head');
     if (!head) return;
     const want = feedScrollTop(head, k, sticky);
@@ -5669,8 +5930,10 @@ function setSort(m){
 })();
 function cardHTML(d, q, contentsOnly=false){
   const id = esc(d.aweme_id), title = splitDesc(d.desc).text || '（无标题）';
+  if (tab === 'downloads') return libraryDownloads.card(d, id, title, q);
+  const local = !!binMedia(d.aweme_id);
   // 失效条目（库已无 / 被回收）：灰卡占位 + 单条删除，不静默清理（用户已拍板）
-  if (d.dead){
+  if (d.dead && !local){
     const rm = tab === 'recent'
       ? '<button type="button" class="ghost" data-action="recent-del" data-id="' + id + '" title="从观看历史删除">删除</button>'
       : (tab === 'clips' ? '<button type="button" class="ghost" data-action="clip-item-del" data-vid="' + id + '" data-clip="' + esc(viewKey() || '') + '" title="从这个夹子移除">从夹子移除</button>' : '');
@@ -5681,16 +5944,18 @@ function cardHTML(d, q, contentsOnly=false){
   }
   const historyDelete = tab === 'localLikes' ? '<button type="button" class="ghost recent-delete" data-action="local-unlike" title="仅移除本地点赞">取消点赞</button>' : tab === 'recent'
     ? '<button type="button" class="ghost recent-delete" data-action="recent-del" data-id="' + id + '" aria-label="从观看历史删除：' + esc(title) + '">删除</button>' : '';
-  const action = tab === 'bin' ? '去原页 ↗' : '播放';
+  const external = tab === 'bin' && !local;
+  const action = local ? '本地播放' : external ? '去原页 ↗' : '播放';
   const img = '<img loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="" src="./covers/' + id + '.jpg">';
   return (contentsOnly ? '' : '<div class="card" data-id="' + id + '">') +
     '<div class="shot"><button type="button" class="shot-play" data-action="play" aria-label="' + esc(action + '：' + title) + '">' +
-    img + (tab === 'bin' ? '<span class="play-hint external" aria-hidden="true">去原页 ↗</span>' :
+    img + (external ? '<span class="play-hint external" aria-hidden="true">去原页 ↗</span>' :
       '<span class="play-hint" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.25a1.45 1.45 0 0 1 2.2-1.24l11 6.75a1.45 1.45 0 0 1 0 2.48l-11 6.75A1.45 1.45 0 0 1 7 18.75Z"/></svg></span>') + '</button>' +
     '<div class="cover-badges">' + (d.localLike && tab === 'like' ? '<span class="q" data-local>本地点赞</span>' :
       '<span class="q">' + esc(d.tag || d.q || '时间未知') + '</span>') +
     '<span class="dur">' + (d.dur > 0 ? fmtDur(d.dur) : '图文') + '</span></div>' + resumeBar(d.aweme_id) +
-    (tab === 'hot' ? '<button type="button" class="exc" data-action="exclude" title="移出分类（X）" aria-label="移出这条作品">移出 ✕</button>' +
+    (tab === 'hot' ? '<button type="button" class="exc" data-action="exclude" title="' +
+      esc(window.revaShortcuts?.tip('exclude', '移出分类') ?? '移出分类（X）') + '" aria-label="移出这条作品">移出 ✕</button>' +
       '<button type="button" class="manage-author" data-action="exclude-author" title="把这位作者的作品移出当前分类">移出作者</button>' : '') +
     '</div><div class="body">' +
     '<button type="button" class="desc" data-action="play" title="' + esc(title) + '"><span>' + hi(title, q) + '</span></button>' +
@@ -5700,7 +5965,7 @@ function cardHTML(d, q, contentsOnly=false){
     '<span class="likes">♥ ' + esc(String(d.digg ?? '-')) + '</span></div>' +
     (tab === 'hot' ? '<div class="hitrow">' + (d.hit || []).map(t => '<button type="button" data-q="' + esc(t) + '" title="只搜「' + esc(t) + '」">#' + esc(t) + '</button>').join('') + '</div>' : '') +
     '<div class="meta win" title="' + esc(LABEL[tab] + ' ' + (d.window || '') + (d.sources ? ' · 原' + d.sources : '')) + '">' +
-      esc(LABEL[tab]) + ' ' + esc(d.window) + (d.sources ? ' · 原' + esc(d.sources) : '') + '</div>' + historyDelete + (contentsOnly ? '</div>' : '</div></div>');
+      esc(LABEL[tab]) + ' ' + esc(d.window) + (d.sources ? ' · 原' + esc(d.sources) : '') + '</div>' + historyDelete + (tab === 'bin' ? '' : '<button type="button" class="download-action" data-action="download" aria-label="' + esc('下载：' + title) + '">下载</button>') + (contentsOnly ? '</div>' : '</div></div>');
 }
 const gridEl = document.getElementById('grid');
 gridEl.addEventListener('animationend', e => {
@@ -5724,9 +5989,10 @@ gridEl.addEventListener('error', e => {
   if (img.tagName !== 'IMG') return;
   const card = img.closest('.card');
   const d = card && (IDX[viewKey()] || {})[card.dataset.id];
-  if (d && d.cover && !img.dataset.f){ img.dataset.f = '1'; img.src = d.cover; return; }
+  if (tab !== 'downloads' && d && d.cover && !img.dataset.f){ img.dataset.f = '1'; img.src = d.cover; return; }
   const fallback = document.createElement('span');
-  fallback.className = 'thumbfail'; fallback.textContent = '封面缺失';
+  fallback.className = 'thumbfail';
+  fallback.textContent = tab === 'downloads' ? '▶ 本地播放' : '封面缺失';
   img.replaceWith(fallback);
 }, true);
 gridEl.addEventListener('click', e => {
@@ -5762,7 +6028,8 @@ gridEl.addEventListener('click', e => {
   const card = control.closest('.card');
   if (!card) return;
   const id = card.dataset.id;
-  if (control.dataset.action === 'play') openVideo(id);
+  if (control.dataset.action === 'download') libraryDownloads.add([itemOf(id)]);
+  else if (control.dataset.action === 'play') openVideo(id);
   else if (control.dataset.action === 'author'){
     openPlay(id);
     setPlayerHud(true); setPlayerMore(true);
@@ -5804,11 +6071,11 @@ function playbackSpace(e){
   if (e.key !== ' ' && e.code !== 'Space') return;
   const held = playSpaceDown;
   if (e.type === 'keyup') playSpaceDown = false;
-  if (!playBox.classList.contains('on')) return;
-  // A Space press owned by the player must also consume its release, even if
-  // the element under focus changes. Enter still activates a tabbed-to button.
+  // Only an owned press may consume Space on release. Keep ownership across
+  // player closure and focus changes to suppress the browser's synthetic click.
   if (!held) {
-    if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || topDialogOpen()) return;
+    if (e.type === 'keyup' || e.repeat || !playBox.classList.contains('on') || e.defaultPrevented ||
+        e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || topDialogOpen()) return;
     if (e.composedPath().some(el => el instanceof Element && (el.isContentEditable || el.matches(
       'input:not(#vtrack,#ctrack),textarea,select:not(#plspeed),#plspeed:open,[role="textbox"],[role="slider"]:not(#vtrack,#ctrack),#commentsPreview,.clip-pick,#discoverPending'
     )))) return;
@@ -5826,49 +6093,7 @@ window.addEventListener('keydown', playbackSpace, true);
 window.addEventListener('keyup', playbackSpace, true);
 window.addEventListener('blur', () => { playSpaceDown = false; });
 
-// Direction keys are reserved for playback in the play layer; in browse mode they
-// drive batch / quarter navigation. Text editing and system/IME combinations retain
-// their native behavior.
-let navArrowLast = 0;   // 长按节流：两次动作最小间隔 120ms（setBatch 幂等兑底）
-window.addEventListener('keydown', e => {
-  if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
-  if (e.target instanceof Element && e.target.closest('dialog[open],#posPop,#discoverPending,#account-guide')) return;
-  if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-  if (e.composedPath().some(el => el instanceof Element &&
-      (el.isContentEditable || el.matches('select,textarea,[role="textbox"],input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"])')))) return;
-  if (['modal3','modal2','modal','catrule','set'].some(id => document.getElementById(id)?.classList.contains('on'))) return;
-  if (ctrlExpandedHud && (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
-      playBox.classList.contains('on') && playerHudVisible() &&
-      ctrlComments.getAttribute('aria-expanded') === 'true') {
-    if (document.querySelector('#commentsPreview:not([hidden])') ||
-        e.target.closest('input,[role="slider"],.clip-pick,#playerMore')) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    const panel = document.getElementById('plcomments');
-    panel.scrollTop += (e.key === 'ArrowUp' ? -1 : 1) * Math.min(100, panel.clientHeight / 2);
-    return;
-  }
-  if (playBox.classList.contains('on') && e.target instanceof Element &&
-      e.target.closest('input,select,[role="slider"],#commentsToggle[aria-expanded="true"],#plcomments,.clip-pick,#playerMore,#captionPreview')) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  if (!playBox.classList.contains('on')){
-    // 浏览态：↑/↓ 换批，←/→ 换季（粒度只到季度）；到端不循环（setBatch 钳位 / jumpQuarter 端部 return）
-    if (searchScopes?.online || searching()) return;
-    if (document.getElementById('posPop')?.classList.contains('on')) return;   // 位置弹层开着：交给它
-    const now = performance.now();
-    if (navArrowLast && now - navArrowLast < 120) return;
-    navArrowLast = now;
-    if (e.key === 'ArrowUp') jump(-1);
-    else if (e.key === 'ArrowDown') jump(1);
-    else if (e.key === 'ArrowLeft') jumpQuarter(-1);
-    else jumpQuarter(1);
-    return;
-  }
-  if (e.key === 'ArrowLeft') stepPlay(-1);
-  else if (e.key === 'ArrowRight') stepPlay(1);
-  else setVolume(volLevel + (e.key === 'ArrowUp' ? .05 : -.05));
-}, true);
+
 
 // Keep native Tab navigation inside whichever dialog is currently open.
 document.addEventListener('keydown', e => {
@@ -5891,62 +6116,17 @@ document.addEventListener('keydown', e => {
   }
 });
 document.addEventListener('keydown', e => {
-  if (e.isComposing || e.keyCode === 229) return;   // 输入法候选期间，按键只交给输入法
-  if (e.ctrlKey || e.metaKey || e.altKey) return;               // 浏览器和系统组合键不触发页面单键操作
-  // F9：现场自诊（任何界面都能按）—— 黑屏时按一下，把这一刻的状态摊在屏幕上，顺便写进 play_log
-  if (e.key === 'F9') { toggleDiag(); e.preventDefault(); return; }
-  if (playBox.classList.contains('on')) {
-    if (document.querySelector('#discoverScan[open]')) return;
-    const pk = e.key.toLowerCase();
-    const target = e.target;
-    if (!(target instanceof Element)) return;
-    if (e.key === 'Escape') {
-      if (e.repeat) { e.preventDefault(); return; }
-      if (!captionPreview.hidden) { closeCaption(); e.preventDefault(); return; }
-      if (returnFromProfile()){ e.preventDefault(); return; }
-      if (playBox.contains(document.fullscreenElement)) closePlay();
-      else if (clipPickEl && playBox.contains(clipPickEl)) closeClipPicker(true);
-      else if (authorMode) exitAuthorMode();
-      else closePlay();
-      e.preventDefault();
-      return;
-    }
-    if (topDialogOpen()) return;
-    if (target.isContentEditable || target.closest('input:not([type="range"]),textarea,select,[role="textbox"]')) return;
-    if (e.key === 'Enter' && target.closest('button,a[href]')) return;
-    if (pk === 'm' || pk === 'f'){
-      e.preventDefault();
-      if (e.repeat) return;
-      if (pk === 'f' && !e.shiftKey) toggleBig();
-      if (pk === 'm'){
-        if (e.shiftKey || !playerHud) toggleMute();
-        else togglePlayerControls();
-      }
-      return;
-    }
-    if (target.closest('#commentsToggle,#plcomments,.clip-pick')) return;
-    if (imgState && (pk === 'a' || pk === 'd') && !e.shiftKey && !e.defaultPrevented &&
-        !target.closest('dialog[open]')) {
-      imgStep(pk === 'a' ? -1 : 1);
-      e.preventDefault();
-      return;
-    }
-    if (imgState && pk === 's' && !e.shiftKey && !e.defaultPrevented) {
-      toggleImageSpread();
-      e.preventDefault();
-      return;
-    }
-    if (discoverFeed && !authorMode && pk === 'l' && !e.shiftKey && !e.defaultPrevented){
-      e.preventDefault();
-      if (!e.repeat) document.getElementById('discoverLike').click();
-      return;
-    }
-    const mode = MODE_KEYS[pk];
-    if (mode && !e.shiftKey && !e.defaultPrevented){
-      e.preventDefault();
-      if (!e.repeat && playMode !== mode) setMode(mode);
-    } else if (pk === 'o' && e.shiftKey) { openDouyin(playId); e.preventDefault(); }
-    else if (pk === 'r') { cycleRot(); e.preventDefault(); }
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+  if (e.repeat) { e.preventDefault(); return; }
+  if (playBox.classList.contains('on') && !topDialogOpen()) {
+    if (!captionPreview.hidden) closeCaption();
+    else if (returnFromProfile()) { /* Profile handled Escape. */ }
+    else if (playBox.contains(document.fullscreenElement)) closePlay();
+    else if (clipPickEl && playBox.contains(clipPickEl)) closeClipPicker(true);
+    else if (authorMode) exitAuthorMode();
+    else closePlay();
+    e.preventDefault();
     return;
   }
   if (document.getElementById('modal').classList.contains('on') ||
@@ -5976,40 +6156,7 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
     return;
   }
-  if (searchScopes?.online){
-    if (e.key === '/' && e.target !== searchInput){ e.preventDefault(); openSearchLine(); }
-    return;
-  }
-  if (e.target.closest?.('#librarySearchPanel')) return;
-  if (e.target.tagName === 'INPUT') {
-    if (e.key === 'Escape') escSearch();
-    return;
-  }
-  const k = e.key.toLowerCase();
-  // O 走 openVideo：**回收站里要跳去抖音原页**（那边已经确认放不出来了），其余标签才是页内播放
-  if (k === 'o') { if (ST[tab].focus) { if (e.shiftKey) openDouyin(ST[tab].focus); else openVideo(ST[tab].focus); } }
-  // X = 把焦点卡从分类里移出（只有分类页有这条；收藏/喜欢是账号真实状态，这页不改）
-  else if (k === 'x' && tab === 'hot') { if (ST[tab].focus) { excCard(ST[tab].focus); e.preventDefault(); } }
-  // 搜索态下批导航一律不响应（按钮也禁用了，见 render）：命中结果跨批次，换批只会把搜索清掉
-  else if (k === '[' && !searching()) { jump(-1); }
-  else if (k === ']' && !searching()) { jump(1); }
-  else if (e.key === '{' && !searching()) { jumpQuarter(-1); }
-  else if (e.key === '}' && !searching()) { jumpQuarter(1); }
-  else if (k === '1') { setTab('fav'); }
-  else if (k === '2') { setTab('hot'); }      // 分类（2026-10-25，插在收藏和喜欢中间）
-  else if (k === '3') { setTab('like'); }
-  else if (k === '4') { setTab('bin'); }
-  else if (k === '5') { setTab('follow'); }
-  else if (k === '6') { setTab('recent'); }
-  else if (k === '7') { setTab('clips'); }
-  else if (k === ',' || k === '?') { openSet(); e.preventDefault(); }   // , 或 ? = 设置（快捷键 + 操作说明）
-  else if (k === '/') { openSearchLine(); e.preventDefault(); }
-  else if (e.key === 'PageUp' && searching()) {
-    if (ST[tab].spage > 0) { ST[tab].spage--; focusFirst(); render(); window.scrollTo({top:0}); }
-    e.preventDefault(); }
-  else if (e.key === 'PageDown' && searching()) {
-    if (ST[tab].spage * SEARCH_CAP + SEARCH_CAP < hitAll(ST[tab].q).length) { ST[tab].spage++; focusFirst(); render(); window.scrollTo({top:0}); }
-    e.preventDefault(); }
+  if (!searchScopes?.online && e.target.matches?.('input')) escSearch();
 });
 
 document.querySelectorAll('.tab').forEach(el => el.onclick = () => setTab(el.dataset.tab));
@@ -6448,6 +6595,96 @@ function initPersonalSettings(){
   paintPersonalStatus();
 }
 initPersonalSettings();
+const refreshSyncCache = (function initSyncCacheSettings(){
+  const pane = document.getElementById('account-panel');
+  const template = document.getElementById('syncCacheSetting');
+  if (template) pane.append(template.content.cloneNode(true));
+  else pane.insertAdjacentHTML('beforeend', `<div class="sec" data-search="视频自动暂存 同步 下载 缓存 离线 流量">
+    <div class="setting-line"><label for="syncCacheEnabled">视频自动暂存</label>
+      <input id="syncCacheEnabled" type="checkbox" role="switch" aria-describedby="syncCacheHint syncCacheStatus" disabled></div>
+    <p id="syncCacheHint">同步时自动把新视频暂存到本机，便于离线播放。开启后会消耗额外网络流量，默认关闭。</p>
+    <p id="syncCacheStatus" role="status" hidden></p>
+    <button id="syncCacheRetry" class="ghost" type="button" hidden>重新读取</button>
+  </div>`);
+  const toggle = pane.querySelector('#syncCacheEnabled');
+  const status = pane.querySelector('#syncCacheStatus');
+  const retry = pane.querySelector('#syncCacheRetry');
+  const account = window.BRIDGE_ACCOUNT?.id || 'legacy';
+  const token = window.BRIDGE_AUTH;
+  let confirmed = false, loaded = false, busy = false;
+
+  function ownsSetting(){
+    const current = window.BRIDGE_ACCOUNT;
+    return !!token && token === window.BRIDGE_AUTH && account === (current?.id || 'legacy') &&
+      RESOLVER === 'http://127.0.0.1:' + (current?.port || 9021) &&
+      (personalAccount ? personalOwner() : !current?.managed);
+  }
+  function checkOwner(){
+    if (!ownsSetting()) throw new Error('设置所属账号已变化。');
+  }
+  function paint(message = '', canRetry = false){
+    const owner = ownsSetting();
+    toggle.checked = owner && confirmed;
+    toggle.disabled = busy || !loaded || !owner;
+    status.textContent = message;
+    status.hidden = !message;
+    retry.hidden = !canRetry || !owner;
+  }
+  async function request(action, enabled){
+    checkOwner();
+    await window.bridgeServicesReady?.();
+    checkOwner();
+    let up = await pingResolver(1200);
+    checkOwner();
+    if (!up) {
+      startResolver();
+      for (let attempt = 0; !up && attempt < 12; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        checkOwner();
+        up = await pingResolver(800);
+      }
+    }
+    checkOwner();
+    if (!up) throw new Error('本地下载服务未启动。');
+    const body = action === 'cache_get' ? {account, action} : {account, action, enabled};
+    const response = await bridgeFetch(RESOLVER + '/downloads', {method:'POST', cache:'no-store',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:AbortSignal.timeout(15000)});
+    const result = await response.json();
+    checkOwner();
+    if (!response.ok || result?.ok !== true || result.account !== account || typeof result.enabled !== 'boolean' ||
+        (action === 'cache_set' && result.enabled !== enabled)) throw new Error('本地下载服务返回异常。');
+    return result.enabled;
+  }
+  async function update(action, enabled){
+    const saving = action === 'cache_set';
+    if (busy || (saving && !loaded)) { paint(status.textContent, !retry.hidden); return; }
+    if (!ownsSetting()) {
+      loaded = false;
+      paint(token ? '页面账号已变化，请重新进入资料库。' : '本地服务凭据缺失，请从 Reva 重新打开资料库。');
+      return;
+    }
+    busy = true;
+    paint(saving ? '正在保存…' : '正在读取…');
+    let message = '';
+    try {
+      const value = await request(action, enabled);
+      checkOwner();
+      confirmed = value;
+      loaded = true;
+    } catch (_) {
+      // 请求中断时服务端可能已经保存，重新读取后才能再次写入。
+      loaded = false;
+      message = !ownsSetting() ? '页面账号已变化，请重新进入资料库。' :
+        (saving ? '无法确认保存结果，已恢复上次确认的显示。请重新读取。' : '读取失败，请重新读取。');
+    } finally {
+      busy = false;
+      paint(message, !loaded);
+    }
+  }
+  retry.onclick = () => update('cache_get');
+  toggle.onchange = () => update('cache_set', toggle.checked);
+  return retry.onclick;
+})();
 // Existing libraries keep their HTML shell on refresh. Move the original controls
 // before indexing the panes, so old and freshly built libraries share one UI.
 const settingsTabs = document.getElementById('setnav');
@@ -6479,6 +6716,7 @@ playbackPane.innerHTML = `
 const settingsDisplay = settingsBody.querySelector('[data-pane="display"]');
 const keysSection = [...settingsDisplay.querySelectorAll('.sec')].find(el => el.querySelector('h3')?.textContent === '播放快捷键') || document.createElement('div');
 keysSection.className = 'sec';
+keysSection.id = 'shortcutSettings';
 keysSection.dataset.search = '自定义 改键 键位 快捷键 截图 书签 画中画 快进 后退 评论 全屏 操作层';
 keysSection.innerHTML = '<h3>播放快捷键</h3>';
 playbackPane.append(keysSection);
@@ -6577,7 +6815,7 @@ columnCard.querySelector('p').textContent = '默认随窗口宽度调整。列�
 const browsingHelp = [...settingsDisplay.querySelectorAll('h3')].find(el => el.textContent === '这一页')?.parentElement;
 if (browsingHelp) {
   browsingHelp.dataset.search = '浏览 搜索 切换 列表 筛选';
-  browsingHelp.innerHTML = `<h3>浏览列表</h3><div class="key-grid"><span>搜索作品 <kbd>/</kbd></span><span>打开设置 <kbd>,</kbd></span><span>切换分区 <kbd>1–7</kbd></span><span>返回列表 <kbd>Esc</kbd></span></div><p>切换列表会保留各自的位置和筛选。手动刷新会重置浏览位置。</p>`;
+  browsingHelp.innerHTML = `<h3>浏览列表</h3><div class="key-grid"><span>搜索作品 <kbd data-shortcut="search">/</kbd></span><span>打开设置 <kbd data-shortcut="settings">,</kbd></span><span>切换分区 <kbd data-shortcut="fav hot like bin follow recent clips">1–7</kbd></span><span>返回列表 <kbd>Esc</kbd></span></div><p>切换列表会保留各自的位置和筛选。手动刷新会重置浏览位置。</p>`;
 }
 const personalTools = document.querySelector('#set .personal-tools');
 if (personalTools) {
@@ -6591,9 +6829,11 @@ emptySearch.innerHTML = '<strong>找不到这项设置</strong><p>试试“扫�
 settingsBody.append(emptySearch);
 const setNav   = [...setBox.querySelectorAll('.snav [data-pane]')];
 const setPanes = [...setBox.querySelectorAll('.pane[data-pane]')];
-function showPane(name){
+function showPane(name, reopening = false){
   emptySearch.hidden = Boolean(name);
   if (name === 'playback') paintPlaybackSettings();
+  if (name === 'accounts' && setBox.classList.contains('on') &&
+      (reopening || !document.getElementById('account-panel').classList.contains('on'))) refreshSyncCache();
   setNav.forEach(b => {
     const on = b.dataset.pane === name;
     b.tabIndex = on ? 0 : -1;
@@ -6683,10 +6923,10 @@ setBox.addEventListener('keydown', e => {
 });
 function openSet(){
   settingsOrigin = document.activeElement;
-  setBox.classList.add('on');
   beforeSearch = null;
   setSearch.value = ''; filterSetNav();
-  showPane(window.BRIDGE_ACCOUNT?.managed ? 'accounts' : 'display');
+  setBox.classList.add('on');
+  showPane(window.BRIDGE_ACCOUNT?.managed ? 'accounts' : 'display', true);
   document.getElementById('setclose').focus(); paintExcluded();
 }
 function closeSet(){
@@ -6942,14 +7182,20 @@ function finishUpdate(latest = legacyUpdateView){
   if (failed) { hideUpd(3500); return; }
   // stamp 变了 = 真出新数据 → 不用等常规那 20 秒；但也不再把页面从脚下抽掉
   const img = new Image();
+  if (latest) finishingLibraryUpdate = img;
+  const release = () => {
+    if (finishingLibraryUpdate === img) finishingLibraryUpdate = null;
+  };
   img.onload = () => {
+    release();
     const v = (img.naturalWidth - 100) + (img.naturalHeight - 100) * 400;
     if (updRunning || started !== roundStart) return;
     if (v > dataBuild) { requestRefresh(v, latest); hideUpd(0); return; }
+    if (latest) requestRefresh(dataBuild, latest);
     updLbl.textContent = '更新完成 · 没有新条目';
     hideUpd(6000);
   };
-  img.onerror = () => hideUpd(4000);
+  img.onerror = () => { release(); hideUpd(4000); };
   img.src = './stamp.png?t=' + Date.now();
 }
 
@@ -6973,9 +7219,12 @@ lookProgress();                                    // 打开页面时可能正�
 const EXC = new Map(); // 分类标识 → 本次会话移出的作品
 let toastTimer = 0;
 
+function setCount(id, v){
+  const el = document.getElementById(id);
+  if (el) el.textContent = v;
+}
 function paintCounts(){
   const n = t => (DATA[t] || []).length;
-  const setCount = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   // 顶栏「分类」的计数跟当前子分类走（每个子标签在 catTabs 行里各报各的数）
   // n-hot 在「筛选」移入侧栏分类区后不再作为库标签存在，统一走 setCount 容错
   setCount('n-fav', n('fav'));
@@ -7263,6 +7512,7 @@ let pendingBuild = 0;           // 发现了但还没换上的新版本
 const IDLE_MS = 3500;           // 停手多久算「空闲」，可以悄悄换数据
 let lastAct = Date.now();
 let requestedLibraryUpdate = null;
+let finishingLibraryUpdate = null;
 function rememberLibraryUpdate(task, action, key){
   if (task?.id && task.kind === action && task.account === window.BRIDGE_ACCOUNT?.id &&
       (action === 'sync' || action === 'rebuild')){
@@ -7273,7 +7523,7 @@ function takeLibraryUpdate(task){
   if (!requestedLibraryUpdate || requestedLibraryUpdate.id !== task.id) return null;
   const {key} = requestedLibraryUpdate;
   requestedLibraryUpdate = null;
-  return {key, rebuild: task.kind === 'rebuild'};
+  return {key};
 }
 ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(ev => {
   window.addEventListener(ev, () => {
@@ -7282,17 +7532,18 @@ function takeLibraryUpdate(task){
   }, {passive: true, capture: true});
 });
 window.addEventListener('scroll', () => { lastAct = Date.now(); }, {passive: true, capture: true});
+window.addEventListener('blur', stopRefreshScroll);
 
 function refreshViewBusy(){
   return searchScopes?.online || updRunning || playBox.classList.contains('on') || setBox.classList.contains('on') ||
     document.querySelector('#organizeDialog[open], #account-guide:not([hidden])') ||
-    (latestRefresh && document.querySelector('#libraryAuthor[open]'));
+    (latestRefresh && (document.hidden || document.querySelector('#libraryAuthor[open]')));
 }
 // 用户正在做事吗？在做事就不动他的画面，只在右下角小胶囊里提示。
 function userBusy(){
   if (refreshViewBusy()) return true;
   if (document.visibilityState === 'hidden') return false;  // 页面在后台：静默换
-  return Date.now() - lastAct < IDLE_MS;
+  return Date.now() - lastAct < (latestRefresh ? 650 : IDLE_MS);
 }
 
 let freshPill = null;
@@ -7315,24 +7566,39 @@ function hidePill(){ if (freshPill) freshPill.classList.remove('on'); }
 let applyTimer = 0;
 let latestRefresh = null;
 function requestRefresh(v, latest = null){
-  if (!(v > dataBuild)) return;
-  if (latest && v >= pendingBuild) latestRefresh = {...latest, build: v};
-  pendingBuild = Math.max(pendingBuild || 0, v);
-  if (!userBusy()){ hidePill(); applyPendingRefresh(); return; }
-  showPill(pendingBuild);
+  if (!(v > dataBuild) && !latest) return;
+  if (latest) latestRefresh = {...latest, build: v};
+  if (v > dataBuild) pendingBuild = Math.max(pendingBuild, v);
+  if (canApplyRefresh(false)){ hidePill(); applyPendingRefresh(); return; }
+  deferRefresh();
+}
+function deferRefresh(){
+  if (pendingBuild) showPill(pendingBuild);
   clearTimeout(applyTimer);
-  applyTimer = setTimeout(waitForIdle, 1200);
+  applyTimer = setTimeout(waitForIdle, latestRefresh ? 250 : 1200);
 }
 function waitForIdle(){
-  if (!pendingBuild) return;
-  if (userBusy()){ applyTimer = setTimeout(waitForIdle, 1500); return; }
+  if (!pendingBuild && !latestRefresh) return;
+  if (!canApplyRefresh(false)){ deferRefresh(); return; }
   hidePill(); applyPendingRefresh();
 }
 
 let dataLoading = false;
+function canApplyRefresh(manual){
+  // A stamp can become visible before the account service reports completion.
+  if ((updRunning && requestedLibraryUpdate) || finishingLibraryUpdate) return false;
+  return manual ? !latestRefresh || !refreshViewBusy() : !userBusy();
+}
 function applyPendingRefresh(manual = false){
   const v = pendingBuild;
-  if (!(v > dataBuild) || dataLoading) return;
+  if (dataLoading || (!v && !latestRefresh)) return;
+  if (!canApplyRefresh(manual)){ deferRefresh(); return; }
+  if (!(v > dataBuild)){
+    const intent = latestRefresh;
+    latestRefresh = null;
+    if (canScrollToLatest(intent)) scrollToLatestBatch(intent.key);
+    return;
+  }
   dataLoading = true;
   const s = document.createElement('script');
   s.src = DATA_JS_URL + '?v=' + v + '&t=' + Date.now();
@@ -7340,14 +7606,9 @@ function applyPendingRefresh(manual = false){
     dataLoading = false;
     const p = window.__BRIDGE_DATA;
     try { s.remove(); } catch(e){}
+    if (!canApplyRefresh(manual)){ deferRefresh(); return; }
     if (!p || !(p.build > dataBuild)) { fullReload(); return; }        // 没读到新的：多半被缓存住了
     if (SHELL_VER && p.shell && p.shell !== SHELL_VER) { fullReload(); return; }  // 页面代码也变了
-    if (!manual && userBusy()){
-      showPill(pendingBuild);
-      clearTimeout(applyTimer);
-      applyTimer = setTimeout(waitForIdle, 1200);
-      return;
-    }
     try { applyPayload(p); } catch(e){ console.error(e); fullReload(); }
   };
   s.onerror = () => { dataLoading = false; fullReload(); };            // 旧库没有这个文件
@@ -7371,10 +7632,11 @@ async function fullReload(){
 
 // 换数据前后，用「视口里第一张卡」当锚点，滚多少补多少。
 // 注意要跑 querySelectorAll：默认贯通视图把卡包在 .bsec 段里，不是 #grid 的直接子节点。
-function captureAnchor(){
+function captureAnchor(indexOfId){
   const g = document.getElementById('grid');
   if (!g) return null;
   for (const c of g.querySelectorAll('.card')){
+    if (indexOfId && !indexOfId.has(c.dataset.id)) continue;
     const r = c.getBoundingClientRect();
     if (r.bottom > 8) return {id: c.dataset.id, top: r.top};
   }
@@ -7415,25 +7677,22 @@ function stopRefreshScroll(){
   refreshScroll = null;
   feedOnScroll();
 }
+function canScrollToLatest(intent){
+  const key = intent?.key;
+  return (key === 'fav' || key === 'like') && key === viewKey() && !libraryDashboard?.open &&
+    !refreshViewBusy() && !document.hidden && feedActive() && BATCHES[key][0]?.items.length;
+}
 function scrollToLatestBatch(key){
-  const move = matchMedia('(prefers-reduced-motion: reduce)');
-  const limit = Math.round(innerHeight * 0.75);
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const grid = document.getElementById('grid');
   const scroll = top => window.scrollTo({top, behavior:'instant'});
-  if (!feedSecs.has(0) || window.scrollY > limit){
-    // 深处的中间批次可能已卸载。只挂最新一批和视口附近，再滑完最后一段。
-    feedLeave(grid);
+  const mountTop = () => {
     grid.replaceChildren();
-    ST[tab].batch = 0;
-    // Lay out .bsec as a feed before measuring. Without .feed the sections
-    // become grid siblings and feedKeep mistakes every batch for a single row.
-    renderFeed(true);
-    scroll(0);
-    feedKeep(grid, BATCHES[key], innerHeight);
-    if (!move.matches) scroll(limit);
-  }
-  const from = window.scrollY;
+    feedSecs.clear();
+    feedMount(grid, 0, 0);
+  };
   const finish = () => {
+    if (!feedSecs.has(0)) mountTop();
     scroll(0);
     ST[tab].batch = 0;
     focusFirst();
@@ -7443,17 +7702,41 @@ function scrollToLatestBatch(key){
     stopRefreshScroll();
     feedOnScroll();
   };
-  if (move.matches || from < 2){ finish(); return; }
+  if (reducedMotion.matches || (feedSecs.has(0) && window.scrollY <= 2)){ finish(); return; }
   const motion = refreshScroll = {frame: 0};
-  const start = performance.now();
+  let start, previous, longDistance;
   const tick = now => {
-    if (viewKey() !== key || !feedActive() || refreshViewBusy() || document.hidden || !document.hasFocus()){
-      stopRefreshScroll();
+    if (!canScrollToLatest({key}) || !feedSecs.size){ stopRefreshScroll(); return; }
+    if (reducedMotion.matches || (feedSecs.has(0) && window.scrollY <= 2)){ finish(); return; }
+    start ??= now;
+    const elapsed = now - start;
+    const dt = Math.min(32, now - (previous ?? now));
+    previous = now;
+    const vh = window.innerHeight;
+    const first = Math.min(...feedSecs.keys());
+    const rect = feedSecs.get(first).getBoundingClientRect();
+    const remaining = window.scrollY + first * Math.max(vh, rect.height);
+    // 超长列表先从阅读位置滑动，再略过中间的离屏批次，留两屏用于减速。
+    longDistance ??= remaining > vh * 45;
+    if (longDistance && elapsed >= 1200 && remaining > vh * 8){
+      mountTop();
+      ST[tab].batch = 0;
+      paintWhere();
+      scroll(vh * 2);
+      for (const sec of feedSecs.values()) updateFeedWindow(sec);
+      motion.frame = requestAnimationFrame(tick);
       return;
     }
-    const progress = Math.max(0, Math.min(1, (now - start) / 380));
-    if (progress === 1 || move.matches){ finish(); return; }
-    scroll(from * (1 - progress) ** 3);
+    // 用距离调速，保留当前位置起步；虚拟段尚未挂载时只估算速度，不用估算值定位。
+    const step = Math.min(vh * 0.7, (0.38 + remaining * 0.008) * dt * Math.min(1, elapsed / 140));
+    if (first > 0 && rect.top + step > -vh * 0.15){
+      feedMountAbove(grid, first - 1, first - 1);
+    }
+    scroll(Math.max(0, window.scrollY - step));
+    for (const [batch, sec] of feedSecs){
+      if (sec.getBoundingClientRect().top > vh + 800){ sec.remove(); feedSecs.delete(batch); }
+      else updateFeedWindow(sec);
+    }
     motion.frame = requestAnimationFrame(tick);
   };
   motion.frame = requestAnimationFrame(tick);
@@ -7462,13 +7745,8 @@ function scrollToLatestBatch(key){
 // 把新载荷装进当前页面：数据、索引、批次、分类全部就地替换。
 function applyPayload(p){
   stopRefreshScroll();
-  const anchor = captureAnchor();
-  const intent = latestRefresh?.build === p.build && p.build >= pendingBuild ? latestRefresh : null;
-  const latest = intent?.key;
-  const showLatest = (latest === 'fav' || latest === 'like') && latest === viewKey() &&
-    !searching() && !authorMode && !ST[tab].sort && !refreshViewBusy() && !document.hidden && document.hasFocus();
-  const priorRows = showLatest ? DATA[latest] || [] : [];
-  const priorFirst = showLatest ? BATCHES[latest]?.[0]?.items || [] : [];
+  let anchor = captureAnchor();
+  const intent = latestRefresh?.build === p.build ? latestRefresh : null;
   const searchView = searching() ? viewKey() : null;
   const searchBatchIds = searchView ? pool().map(d => d.aweme_id) : [];
   const before = {fav: (DATA.fav || []).length, like: (DATA.like || []).length};
@@ -7477,6 +7755,8 @@ function applyPayload(p){
   const prevById = {};
   for (const k of Object.keys(DATA)) prevById[k] = new Map((DATA[k] || []).map(d => [d.aweme_id, d]));
   const nextData = p.data || {};
+  dashboardRows = {fav: nextData.fav, like: nextData.like, bin: nextData.bin};
+  dashboardStats = null;
   for (const k of Object.keys(nextData)){
     const prev = prevById[k];
     if (!prev || !prev.size) continue;
@@ -7518,6 +7798,8 @@ function applyPayload(p){
     const removed = EXC.get(k);
     if (removed) for (const id of removed) dropRowIn(k, id);
   }
+  if (libraryDownloads) libraryDownloads.restoreRows();
+  else DATA.downloads = [];
   // 5) 分类状态表
   for (const k of Object.keys(CAT_ST)) if (CAT_KEYS.indexOf(k) < 0) delete CAT_ST[k];
   for (const k of CAT_KEYS){
@@ -7532,12 +7814,16 @@ function applyPayload(p){
     const list = BATCHES[viewKey()];
     const indexOfId = new Map();
     for (let i = 0; i < list.length; i++) for (const it of list[i].items) indexOfId.set(it.aweme_id, i);
+    if (anchor && !indexOfId.has(anchor.id)) anchor = captureAnchor(indexOfId);
+    const anchorCard = anchor && document.querySelector('#grid .card[data-id="' + CSS.escape(anchor.id) + '"]');
+    const anchorSection = anchorCard?.closest('.bsec');
     const remapped = new Map();
     let movedBatch = null;
     const oldBatch = ST[tab].batch | 0;
     for (const [k, sec] of [...feedSecs].sort((a, b) => a[0] - b[0])){
-      const c = sec.querySelector('.card');
-      const nk = c ? indexOfId.get(c.dataset.id) : undefined;
+      const kept = sec === anchorSection ? anchorCard :
+        Array.from(sec.querySelectorAll('.card')).find(card => indexOfId.has(card.dataset.id));
+      const nk = kept ? indexOfId.get(kept.dataset.id) : undefined;
       if (nk === undefined || remapped.has(nk)){ sec.remove(); continue; }   // 这一批没了：段也摘掉
       remapped.set(nk, sec);
       sec.dataset.b = nk;
@@ -7587,17 +7873,12 @@ function applyPayload(p){
   paintCounts();
   render();
   if (searching()) invalidateFilterPlayback();
+  if (libraryDashboard?.open) refreshDashboard();
+  const scrollToTop = canScrollToLatest(intent);
+  if (scrollToTop) restoreAnchor(anchor);
   document.dispatchEvent(new Event('bridge:library-updated'));
-  const rowsChanged = showLatest && (priorRows.length !== DATA[latest]?.length ||
-    priorRows.some((row, i) => row !== DATA[latest][i]));
-  const first = showLatest ? BATCHES[latest]?.[0]?.items : null;
-  if (first?.length && feedActive() && latest === viewKey() && !refreshViewBusy() &&
-      (intent.rebuild || rowsChanged || first.length !== priorFirst.length || first.some((row, i) => row !== priorFirst[i]))){
-    restoreAnchor(anchor);
-    scrollToLatestBatch(latest);
-  } else {
-    requestAnimationFrame(() => restoreAnchor(anchor));   // 等布局落定再补偿，避免先跳一下
-  }
+  if (scrollToTop) scrollToLatestBatch(intent.key);
+  else requestAnimationFrame(() => restoreAnchor(anchor));   // 等布局落定再补偿，避免先跳一下
   if (latestRefresh?.build <= dataBuild) latestRefresh = null;
   if (pendingBuild && !(pendingBuild > dataBuild)) pendingBuild = 0;
   hidePill();

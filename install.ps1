@@ -82,7 +82,7 @@ function Test-System {
 function Test-ReleaseFiles {
     # Packaging consumes this literal list. WebView2 DLLs and venv are checked separately.
     $files = @(
-        'Reva.exe', 'Reva.exe.config', 'install.cmd', 'install.ps1', 'requirements.txt',
+        'Reva.exe', 'Reva.exe.config', 'install.cmd', 'install.ps1', 'requirements.txt', 'reva_update.py',
         'update.ps1', 'update-launcher.vbs', '更新收藏.cmd',
         'bridge_security.py', 'cover_optimize.py', 'douyin_fav_http.py', 'douyin_lib.py',
         'douyin_like.py', 'douyin_like_http.py', 'douyin_session.py',
@@ -90,6 +90,7 @@ function Test-ReleaseFiles {
         'reva\__init__.py', 'reva\accounts.py', 'reva\account_server.py', 'reva\account_worker.py',
         'reva\author_profile.py', 'reva\classification.py', 'reva\comments.py', 'reva\discover.py',
         'reva\discover_likes.py', 'reva\discover_session.py',
+        'reva\downloads.py', 'reva\sync_cache.py', 'reva\recycle_check.py',
         'reva\douyin_search.py', 'reva\exclusions.py', 'reva\frontend.py', 'reva\ledger.py',
         'reva\library.py', 'reva\library_api.py', 'reva\local_http.py', 'reva\login_help.py',
         'reva\maintenance.py', 'reva\page_refresh.py', 'reva\paths.py', 'reva\personal.py',

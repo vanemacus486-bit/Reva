@@ -21,7 +21,7 @@ LOG = DATA / "cats_rebuild.log"
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED_CATEGORY_IDS = frozenset({
-    "fav", "like", "bin", "follow", "recent", "clips", "locallikes", "one",
+    "fav", "like", "bin", "follow", "recent", "clips", "locallikes", "downloads", "one",
     "constructor", "prototype",
 })
 WORDS = ("tags", "kw", "dance", "fit", "neg")

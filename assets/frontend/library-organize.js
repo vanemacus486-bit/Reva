@@ -44,7 +44,7 @@
     <div class="org-line"><select id="orgScope" aria-label="作品范围"><option value="current">当前结果</option><option value="all">收藏与喜欢 · 合并去重</option><option value="both">同时收藏和喜欢</option><option value="fav">仅在收藏</option><option value="like">仅在喜欢</option></select>
     <input id="orgSearch" type="search" placeholder="搜索标题、作者或作品 ID" aria-label="在整理结果中搜索" autofocus></div>
     <div class="org-line"><label><input type="checkbox" id="orgAll">全选本页</label><span id="orgCount" class="org-count"></span><button id="orgPrev" aria-label="上一页">‹</button><span id="orgPage"></span><button id="orgNext" aria-label="下一页">›</button></div>
-    <div class="org-list"></div><div class="org-line org-foot"><output aria-live="polite"></output><button id="orgClear">取消选择</button><button id="orgRemove">移出收藏夹</button><button class="org-primary" id="orgAdd">加入一条收藏夹</button></div>`;
+    <div class="org-list"></div><div class="org-line org-foot"><output aria-live="polite"></output><button id="orgClear">取消选择</button><button id="orgRemove">移出收藏夹</button><button id="orgDownload">下载所选</button><button class="org-primary" id="orgAdd">加入一条收藏夹</button></div>`;
   document.body.append(dialog);
   const $ = id => dialog.querySelector('#org' + id);
   const list = dialog.querySelector('.org-list'), status = dialog.querySelector('output');
@@ -92,6 +92,7 @@
     $('Add').disabled = saving || selected.size === inClip;
     $('Remove').disabled = saving || !inClip;
     $('Clear').disabled = !selected.size;
+    $('Download').disabled = saving || !selected.size;
     $('Remove').textContent = '移出收藏夹';
     status.textContent = message || (selected.size ? `已选 ${selected.size} 条 · 夹内 ${inClip} 条` : '按作品 ID 去重，保留原收藏和喜欢');
   }
@@ -173,6 +174,14 @@
   };
   $('Clear').onclick = () => {selected.clear();draw();};
   $('Add').onclick = () => batch(true); $('Remove').onclick = () => batch(false);
+  $('Download').onclick = async () => {
+    if (saving || !selected.size) return;
+    const rows = [...selected].map(id => index.get(id)?.d).filter(Boolean);
+    saving = true; update('正在提交下载…');
+    const message = await libraryDownloads.add(rows);
+    saving = false;
+    if (dialog.open) update(message);
+  };
   list.onchange = e => {
     const row = e.target.closest('.org-row'); if (!row) return;
     selected[e.target.checked ? 'add' : 'delete'](row.dataset.id); update();
@@ -200,3 +209,251 @@
     if (dialog.open){buildIndex();filter(false);}
   });
 })();
+
+// Account-scoped snapshots from the download service. The library payload never owns these rows.
+libraryDownloads = (() => {
+  const account = window.BRIDGE_ACCOUNT?.id || 'legacy';
+  const token = window.BRIDGE_AUTH;
+  const accountError = '页面账号已变化，请重新进入资料库。';
+  const states = {queued:'排队中', downloading:'下载中', ready:'已下载', failed:'下载失败'};
+  const encoder = new TextEncoder();
+  let rows = [], folder = '', message = '', pending = null, poll = 0;
+
+  const panel = document.createElement('section');
+  panel.id = 'downloadsControls';
+  panel.hidden = true;
+  panel.setAttribute('aria-label', '下载目录和进度');
+  panel.innerHTML = '<div id="downloadsDirectory" hidden>下载目录 <span id="downloadsFolder"></span></div>' +
+    '<button type="button" id="downloadsRefresh" class="download-action">刷新</button>' +
+    '<div id="downloadsStatus" role="status"></div>';
+  document.getElementById('wrap').prepend(panel);
+  const folderText = panel.querySelector('#downloadsFolder');
+  const status = panel.querySelector('#downloadsStatus');
+  const refreshButton = panel.querySelector('#downloadsRefresh');
+  refreshButton.onclick = refresh;
+
+  const playerButton = document.createElement('button');
+  playerButton.id = 'pldownload';
+  playerButton.type = 'button';
+  playerButton.className = 'wide';
+  playerButton.textContent = '下载';
+  playerButton.onclick = () => add([itemOf(playId)]);
+  document.getElementById('plclips').before(playerButton);
+
+  function owner(){
+    const current = window.BRIDGE_ACCOUNT;
+    return !!token && token === window.BRIDGE_AUTH && account === (current?.id || 'legacy') &&
+      RESOLVER === 'http://127.0.0.1:' + (current?.port || 9021) &&
+      (personalAccount ? personalOwner() : !current?.managed);
+  }
+  function restoreRows(){
+    DATA.downloads = owner() ? rows : [];
+    IDX.downloads = Object.fromEntries(DATA.downloads.map(row => [row.aweme_id, row]));
+    BATCHES.downloads = DATA.downloads.length ? [{name:'本地', count:rows.length, items:rows}] : [];
+    delete ROAMB.downloads;
+  }
+  function publish(){
+    const previous = IDX.downloads;
+    restoreRows();
+    if (tab === 'downloads'){
+      syncFocusForView();
+      render();
+    } else if (tab === 'bin' && [...document.querySelectorAll('#grid .card[data-id]')].some(card => {
+      const id = card.dataset.id;
+      return !!previous?.[id]?.media !== !!media(id);
+    })) {
+      render();
+    } else paint();
+  }
+  function verifyOwner(){
+    if (owner()) return true;
+    clearTimeout(poll);
+    const changed = rows.length || folder;
+    rows = []; folder = ''; message = token ? accountError : '本地下载服务未授权，请重新进入资料库。';
+    if (tab === 'downloads' && playId) closePlay();
+    if (changed) publish();
+    else paint();
+    return false;
+  }
+  function paint(){
+    panel.hidden = tab !== 'downloads';
+    const owned = owner();
+    folderText.textContent = owned ? folder : '';
+    folderText.parentElement.hidden = !folderText.textContent;
+    refreshButton.setAttribute('aria-disabled', String(!!pending));
+    const active = owned ? rows.filter(row => row.downloadState === 'queued' || row.downloadState === 'downloading').length : 0;
+    const text = [message, active ? `${active} 个下载任务进行中` : ''].filter(Boolean).join(' · ');
+    if (status.textContent !== text) status.textContent = text;
+    setCount('n-downloads', owned ? rows.length : 0);
+  }
+  function paintPlayer(d){
+    playerButton.hidden = tab === 'downloads' || tab === 'bin' || !d || !!d.dead;
+    playerButton.title = window.revaShortcuts?.tip('download', '下载当前作品') || '下载当前作品';
+  }
+  function localURL(value){
+    try {
+      const url = new URL(value);
+      return url.origin === RESOLVER && /^\/downloads\/media\/[A-Za-z0-9_-]{43}$/.test(url.pathname) &&
+        !url.username && !url.password && !url.search && !url.hash ? value : '';
+    } catch (_) { return ''; }
+  }
+  function localMedia(value){
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(localMedia);
+    const media = {...value};
+    for (const [key, part] of Object.entries(value)){
+      if (key === 'url') media[key] = localURL(part);
+      else if (key === 'urls') media[key] = Array.isArray(part) ? part.map(localURL).filter(Boolean) : [];
+      else media[key] = localMedia(part);
+    }
+    return media;
+  }
+  function accept(result){
+    const next = new Map();
+    for (const raw of result.items){
+      if (!raw || !/^\d{6,24}$/.test(raw.aweme_id) || !Object.hasOwn(states, raw.state)) continue;
+      const item = metadata(raw), state = raw.state;
+      const media = state === 'ready' ? localMedia(raw.media) : null;
+      const prior = IDX.downloads[item.aweme_id];
+      const row = {...item, dur:item.duration_ms / 1000, kind:item.media_kind,
+        cover:localURL(raw.cover), downloadState:state, downloadError:String(raw.error || ''),
+        bytes:Math.max(0, Number(raw.bytes) || 0), created:Number(raw.created) || 0,
+        source:raw.source === 'sync' ? 'sync' : 'manual', media};
+      next.set(item.aweme_id, prior && JSON.stringify(prior) === JSON.stringify(row) ? prior : row);
+    }
+    rows = [...next.values()];
+    folder = typeof result.folder === 'string' ? result.folder : '';
+    publish();
+  }
+  function metadata(d){
+    const rawKind = String(d.media_kind || d.kind || d.media_type || '').toLowerCase();
+    const kind = ['album','image','live','video'].includes(rawKind) ? rawKind : '';
+    const duration = Number(d.duration_ms ?? Number(d.dur || 0) * 1000);
+    return {aweme_id:String(d.aweme_id), desc:String(d.desc || ''), author:String(d.author || ''),
+      author_uid:String(d.author_uid || ''), media_kind:kind || (duration > 0 ? 'video' : 'image'),
+      duration_ms:Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0, publish:String(d.publish || '')};
+  }
+  const body = (action, items) => JSON.stringify(items ? {account, action, items} : {account, action});
+  function chunks(items){
+    const limit = 64 * 1024, overhead = encoder.encode(body('add', [])).length;
+    const groups = [];
+    let group = [], size = overhead;
+    for (const item of items){
+      const bytes = encoder.encode(JSON.stringify(item)).length;
+      if (bytes + overhead > limit) throw new Error('有作品资料过长，无法提交下载。');
+      if (group.length === 100 || size + bytes + (group.length ? 1 : 0) > limit){
+        groups.push(group); group = []; size = overhead;
+      }
+      size += bytes + (group.length ? 1 : 0);
+      group.push(item);
+    }
+    if (group.length) groups.push(group);
+    return groups;
+  }
+  async function request(action, items){
+    if (!owner()) throw new Error(accountError);
+    await window.bridgeServicesReady?.();
+    if (!owner()) throw new Error(accountError);
+    let result;
+    try {
+      const response = await bridgeFetch(RESOLVER + '/downloads', {method:'POST', cache:'no-store',
+        headers:{'Content-Type':'application/json'}, body:body(action, items), signal:AbortSignal.timeout(15000)});
+      result = await response.json();
+      if (!response.ok && result?.ok) throw new Error();
+    } catch (_) { throw new Error('无法连接本地下载服务，请重试。'); }
+    if (!owner()) throw new Error(accountError);
+    if (!result?.ok || !Array.isArray(result.items)) throw new Error(result?.error || '下载服务返回异常，请重试。');
+    accept(result);
+  }
+  function schedule(){
+    clearTimeout(poll);
+    if ((tab === 'downloads' || tab === 'bin') && !document.hidden && owner() && rows.some(row => ['queued','downloading'].includes(row.downloadState)))
+      poll = setTimeout(refreshSnapshot, 1500);
+  }
+  function refreshSnapshot(){
+    if (!verifyOwner()) return;
+    if (pending) return pending;
+    clearTimeout(poll);
+    message = '正在读取下载…';
+    pending = request('list').then(() => { message = ''; }, error => {
+      if (verifyOwner()) message = error.message;
+    }).finally(() => { pending = null; paint(); schedule(); });
+    paint();
+    return pending;
+  }
+  function refresh(){
+    if (tab === 'downloads') return refreshSnapshot();
+  }
+  async function refreshForBin(){
+    await refreshSnapshot();
+  }
+  async function add(selection){
+    if (!verifyOwner()) { toast(message); return message; }
+    // Let an in-flight list finish before a mutation so a stale snapshot cannot overwrite it.
+    if (pending){
+      const feedback = '下载服务正在处理，请稍后重试。';
+      toast(feedback);
+      return feedback;
+    }
+    const unique = new Map();
+    for (const d of selection) if (d && !d.dead && /^\d{6,24}$/.test(d.aweme_id)) unique.set(d.aweme_id, metadata(d));
+    let sent = 0, feedback;
+    const task = async () => {
+      try {
+        if (!unique.size) return '没有可下载的作品';
+        for (const group of chunks(unique.values())){
+          await request('add', group);
+          sent += group.length;
+        }
+        return `已提交 ${sent} 条下载`;
+      } catch (error) {
+        if (!verifyOwner()) return message;
+        return sent ? `已提交 ${sent} 条，剩余作品提交失败 · ${error.message}` : error.message;
+      }
+    };
+    message = '正在提交下载…';
+    clearTimeout(poll);
+    pending = task();
+    paint();
+    try { feedback = await pending; }
+    finally { pending = null; }
+    if (verifyOwner()){
+      message = feedback;
+      paint(); schedule(); toast(feedback);
+    }
+    return feedback;
+  }
+  function onTab(){
+    clearTimeout(poll);
+    if (tab === 'downloads') refresh();
+    else if (tab === 'bin') refreshForBin();
+  }
+  function row(id){ return owner() ? IDX.downloads[id] : undefined; }
+  function media(id){
+    const result = row(id)?.media;
+    return result?.ok && result.url ? result : null;
+  }
+  function card(d, id, title, q){
+    const ready = !!media(d.aweme_id);
+    const cover = ready ? '<img loading="lazy" decoding="async" alt="" src="' + esc(d.cover || './covers/' + id + '.jpg') + '">' :
+      '<span class="thumbfail">' + states[d.downloadState] + '</span>';
+    const shot = ready ? '<button type="button" class="shot-play" data-action="play" aria-label="' + esc('本地播放：' + title) + '">' + cover + '</button>' : cover;
+    const caption = ready ? '<button type="button" class="desc" data-action="play"><span>' + hi(title, q) + '</span></button>' :
+      '<div class="desc"><span>' + hi(title, q) + '</span></div>';
+    const size = d.bytes ? ' · ' + (d.bytes / (1024 * 1024)).toLocaleString(undefined, {maximumFractionDigits:2, minimumFractionDigits:2}) + ' MB' : '';
+    const retry = d.downloadState === 'failed' ? '<button type="button" class="download-action" data-action="download">重试下载</button>' : '';
+    const state = d.downloadState === 'ready' && !ready ? '本地文件不可用' : states[d.downloadState];
+    const sourceLabel = d.source === 'sync' ? '同步缓存' : '主动下载';
+    return '<div class="card download-card" data-id="' + id + '"><div class="shot">' + shot + '</div><div class="body">' +
+      caption + '<div class="meta">' + esc(d.author || '未知作者') + (d.publish ? ' · ' + esc(d.publish.slice(0,10)) : '') + '</div>' +
+      '<div class="download-state" data-state="' + d.downloadState + '">' + sourceLabel + ' · ' + state + size + '</div>' +
+      (d.downloadError ? '<div class="download-error">' + esc(d.downloadError) + '</div>' : '') + retry + '</div></div>';
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(poll);
+    else onTab();
+  });
+  window.addEventListener('focus', () => { if (tab === 'downloads') verifyOwner(); });
+  return {add, card, media, onTab, paint, paintPlayer, refresh, refreshForBin, restoreRows, row};
+})();
+if (tab === 'downloads' || tab === 'bin') libraryDownloads.onTab();

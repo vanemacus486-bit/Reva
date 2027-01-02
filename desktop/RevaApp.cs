@@ -21,10 +21,15 @@ using Microsoft.Web.WebView2.WinForms;
 
 [assembly: System.Reflection.AssemblyTitle("Reva")]
 [assembly: System.Reflection.AssemblyProduct("Reva")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
 
 internal static class RevaApp
 {
     internal static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
+    internal static readonly bool IsolatedRoot = File.Exists(Path.Combine(Root, ".reva-tester"));
+    internal static readonly string ManagerPort = IsolatedRoot ? "29122" : "9022";
+    internal static readonly string ResolverPort = IsolatedRoot ? "29121" : "9021";
     internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     internal static bool Smoke;
     internal static bool SmokeHold;
@@ -32,6 +37,13 @@ internal static class RevaApp
     internal static int DebugPort;
     internal static int FixturePort;
     internal static int ExitCode;
+    internal static bool ReleaseLaunch { get; private set; }
+    internal static bool UpdateBootPending { get; private set; }
+    private const string UpdateChildVariable = "REVA_UPDATE_CHILD";
+    private const string UpdateArguments = "-I -B reva_update.py ";
+    private static readonly string UpdateDirectory = Path.Combine(Root, ".reva-update");
+    internal static readonly string UpdatePython = Path.Combine(Root, "venv", "Scripts", "python.exe");
+    internal const string UpdateCheckArguments = UpdateArguments + "check";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetDllDirectory(string path);
@@ -64,9 +76,9 @@ internal static class RevaApp
                     DebugPort = port;
                 }
             }
-            if (!SetDllDirectory(Path.Combine(Root, "desktop", "runtime")))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            return Run();
+            ReleaseLaunch = IsReleaseLaunch();
+            if (!ReleaseLaunch) return RunDesktop();
+            return RunRelease();
         }
         catch (Exception ex)
         {
@@ -81,20 +93,109 @@ internal static class RevaApp
                 }
                 catch { }
             }
-            else MessageBox.Show(ex.Message, "Reva", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            else if (!UpdateBootPending) MessageBox.Show(ex.Message, "Reva", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return ExitCode;
         }
+    }
+
+    private static bool IsReleaseLaunch()
+    {
+        return !Smoke && string.Equals(Path.GetFileName(Application.ExecutablePath), "Reva.exe", StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(Path.Combine(Root, "reva-release.json")) && File.Exists(Path.Combine(Root, "reva_update.py")) &&
+            !HasRootMarker(".git") && !HasRootMarker(".reva-tester") && !HasRootMarker(".bridge-isolated-test");
+    }
+
+    private static bool HasRootMarker(string name)
+    {
+        string path = Path.Combine(Root, name);
+        return File.Exists(path) || Directory.Exists(path);
+    }
+
+    private static int RunRelease()
+    {
+        string child = Environment.GetEnvironmentVariable(UpdateChildVariable);
+        Environment.SetEnvironmentVariable(UpdateChildVariable, null);
+        FileStream launchLock;
+        try
+        {
+            launchLock = new FileStream(Path.Combine(Root, ".reva-launch.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException ex)
+        {
+            int error = ex.HResult & 0xffff;
+            if (error != 32 && error != 33) return 1; // Sharing/lock violations are the only normal contention.
+            try
+            {
+                EventWaitHandle existing;
+                if (EventWaitHandle.TryOpenExisting(InstanceName() + "_Activate",
+                        System.Security.AccessControl.EventWaitHandleRights.Modify, out existing))
+                    using (existing) existing.Set();
+            }
+            catch (UnauthorizedAccessException) { } // Another session or user may hold the installation lock.
+            return 0;
+        }
+        catch (UnauthorizedAccessException) { return 1; }
+
+        using (launchLock)
+        {
+            bool booting = File.Exists(Path.Combine(UpdateDirectory, "booting"));
+            UpdateBootPending = child == "1" && booting;
+            bool recovering = booting || File.Exists(Path.Combine(UpdateDirectory, "journal.json"));
+            bool staged = child != "defer" && File.Exists(Path.Combine(UpdateDirectory, "ready.json"));
+            if (!UpdateBootPending && (recovering || staged))
+            {
+                int result = DelegateUpdateLaunch();
+                if (result == 0 || recovering) return result;
+                // A missing helper cannot justify blocking an intact installation.
+            }
+            return RunDesktop();
+        }
+    }
+
+    private static int DelegateUpdateLaunch()
+    {
+        try
+        {
+            // This child must outlive the entry point and acquire the lock after it closes.
+            using (Process process = Process.Start(new ProcessStartInfo(UpdatePython, UpdateArguments + "launch") {
+                WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
+            })) return process == null ? 1 : 0;
+        }
+        catch (System.ComponentModel.Win32Exception) { return 1; }
+        catch (InvalidOperationException) { return 1; }
+    }
+
+    internal static void MarkUpdateHealthy()
+    {
+        if (!File.Exists(Path.Combine(UpdateDirectory, "booting")))
+            throw new InvalidOperationException("Update boot marker disappeared.");
+        using (FileStream marker = File.Open(Path.Combine(UpdateDirectory, "healthy"),
+            FileMode.Create, FileAccess.Write, FileShare.Read)) { }
+        UpdateBootPending = false;
+    }
+
+    private static int RunDesktop()
+    {
+        if (!SetDllDirectory(Path.Combine(Root, "desktop", "runtime")))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return Run();
+    }
+
+    private static string InstanceName()
+    {
+        string identity;
+        using (SHA256 hash = SHA256.Create())
+            identity = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(
+                Path.GetFullPath(Root).TrimEnd('\\').ToUpperInvariant()))).Replace("-", "");
+        return @"Local\Bridge_" + identity + (Smoke ? "_Smoke" : "");
     }
 
     // Keep WebView2 type loading inside the startup exception boundary.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int Run()
     {
-        string identity;
-        using (SHA256 hash = SHA256.Create())
-            identity = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(
-                Path.GetFullPath(Root).TrimEnd('\\').ToUpperInvariant()))).Replace("-", "");
-        string name = @"Local\Bridge_" + identity + (Smoke ? "_Smoke" : "");
+        string name = InstanceName();
         bool created;
         using (Mutex mutex = new Mutex(true, name + "_Mutex", out created))
         using (EventWaitHandle activate = new EventWaitHandle(false, EventResetMode.AutoReset, name + "_Activate"))
@@ -135,10 +236,14 @@ internal static class RevaApp
 internal sealed class RevaForm : Form
 {
     private readonly string PingUrl = "http://127.0.0.1:" +
-        (RevaApp.FixturePort == 0 ? 9021 : RevaApp.FixturePort) + "/ping";
+        (RevaApp.FixturePort == 0 ? int.Parse(RevaApp.ResolverPort) : RevaApp.FixturePort) + "/ping";
     private readonly EventWaitHandle activate;
     private readonly System.Windows.Forms.Timer activationTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer smokeTimer = new System.Windows.Forms.Timer();
+    private System.Windows.Forms.Timer updateBootTimer;
+    private ulong updateBootNavigation;
+    private Task updateCheck;
+    private ResolverJob updateCheckJob;
     private NotifyIcon libraryNotification;
     private readonly SemaphoreSlim resolverGate = new SemaphoreSlim(1, 1);
     private readonly CancellationTokenSource closingToken = new CancellationTokenSource();
@@ -238,6 +343,12 @@ internal sealed class RevaForm : Form
             Size = new Size(Math.Min(Width, work.Width), Math.Min(Height, work.Height));
             Location = new Point(work.Left + (work.Width - Width) / 2, work.Top + (work.Height - Height) / 2);
             if (RevaApp.Smoke) smokeTimer.Start();
+            if (RevaApp.UpdateBootPending)
+            {
+                updateBootTimer = new System.Windows.Forms.Timer { Interval = 90000 };
+                updateBootTimer.Tick += delegate { FailUpdateBoot(); };
+                updateBootTimer.Start();
+            }
             initialization = InitializeAsync();
         };
         FormClosing += OnClosing;
@@ -356,10 +467,10 @@ internal sealed class RevaForm : Form
             Controls.Add(web);
             splash.BringToFront();
             await web.EnsureCoreWebView2Async(environment);
+            closingToken.Token.ThrowIfCancellationRequested();
             if (RevaApp.FixturePort != 0) web.CoreWebView2.IsMuted = true;
             // Match the dark page backdrop before the first paint to avoid a white frame.
             web.DefaultBackgroundColor = Color.FromArgb(11, 11, 12);
-            closingToken.Token.ThrowIfCancellationRequested();
             web.CoreWebView2.Settings.IsNonClientRegionSupportEnabled = true;
             web.CoreWebView2.NavigationStarting += OnNavigationStarting;
             web.CoreWebView2.FrameNavigationStarting += OnFrameNavigationStarting;
@@ -404,6 +515,7 @@ internal sealed class RevaForm : Form
     {
         if (closing || closingToken.IsCancellationRequested) return;
         if (RevaApp.Smoke) { Report(ex, true); return; }
+        if (RevaApp.UpdateBootPending) { FailUpdateBoot(); return; }
         splash.Visible = true;
         startupStatus.Visible = true;
         startupStatus.Text = "启动未完成。\n本地资料仍然保留，请重试。";
@@ -418,6 +530,36 @@ internal sealed class RevaForm : Form
                 initialization = InitializeAsync();
             });
         else Close();
+    }
+
+    private void FailUpdateBoot()
+    {
+        if (!RevaApp.UpdateBootPending || closing) return;
+        RevaApp.ExitCode = 1;
+        Close();
+    }
+
+    private async Task RunUpdateCheckAsync()
+    {
+        try
+        {
+            await Task.Delay(10000, closingToken.Token);
+            closingToken.Token.ThrowIfCancellationRequested();
+            updateCheckJob = new ResolverJob();
+            using (Process process = updateCheckJob.Start(RevaApp.UpdatePython, RevaApp.UpdateCheckArguments))
+            {
+                Stopwatch elapsed = Stopwatch.StartNew();
+                while (!process.HasExited && elapsed.ElapsedMilliseconds < 60000)
+                    await Task.Delay(200, closingToken.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+        catch (InvalidOperationException) { }
+        finally
+        {
+            if (updateCheckJob != null) { updateCheckJob.Dispose(); updateCheckJob = null; }
+        }
     }
 
     private void StartServices()
@@ -505,9 +647,9 @@ internal sealed class RevaForm : Form
             try
             {
                 bool isolated = File.Exists(Path.Combine(RevaApp.Root, ".bridge-isolated-test"));
-                string managerPort = isolated ? Environment.GetEnvironmentVariable("BRIDGE_MANAGER_PORT") : "9022";
+                string managerPort = isolated ? Environment.GetEnvironmentVariable("BRIDGE_MANAGER_PORT") : RevaApp.ManagerPort;
                 int parsedPort;
-                if (!int.TryParse(managerPort, out parsedPort) || parsedPort < 1 || parsedPort > 65535) parsedPort = 9022;
+                if (!int.TryParse(managerPort, out parsedPort) || parsedPort < 1 || parsedPort > 65535) parsedPort = int.Parse(RevaApp.ManagerPort);
                 string text = await http.GetStringAsync("http://127.0.0.1:" + parsedPort + "/ping");
                 Dictionary<string, object> ping = RevaApp.Json.Deserialize<Dictionary<string, object>>(text);
                 if (Convert.ToBoolean(ping["ok"]) && Path.GetFullPath((string)ping["home"]).TrimEnd('\\').Equals(Path.GetFullPath(RevaApp.Root).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
@@ -652,6 +794,7 @@ internal sealed class RevaForm : Form
         // Protocol navigations are cancel-only. Only the validated message bridge runs commands.
         bool protocol = IsProtocol(e.Uri);
         if (protocol || !IsMainHtml(e.Uri)) e.Cancel = true;
+        else if (RevaApp.UpdateBootPending) updateBootNavigation = e.NavigationId;
         try { if (!protocol && e.Cancel) OpenExternal(e.Uri); }
         catch (Exception ex) { Report(ex, false); }
     }
@@ -827,18 +970,34 @@ internal sealed class RevaForm : Form
 
     private async void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        if (e.IsSuccess)
+        if (RevaApp.UpdateBootPending && (closing || updateBootNavigation != e.NavigationId)) return;
+        try
         {
-            splash.Visible = false;
-            if (web != null) web.BringToFront();
-            PublishWindowState();
+            if (e.IsSuccess)
+            {
+                splash.Visible = false;
+                if (web != null) web.BringToFront();
+                PublishWindowState();
+                if (!closing && web != null && !web.ContainsFocus) web.Focus();
+            }
+            else if (!closing)
+            {
+                ReportStartupFailure(new InvalidOperationException("本地页面未能载入：" + e.WebErrorStatus));
+                return;
+            }
         }
-        else if (!closing)
+        catch (Exception ex)
         {
-            ReportStartupFailure(new InvalidOperationException("本地页面未能载入：" + e.WebErrorStatus));
+            if (!RevaApp.UpdateBootPending) throw;
+            ReportStartupFailure(ex);
             return;
         }
-        if (e.IsSuccess && !closing && web != null && !web.ContainsFocus) web.Focus();
+        if (RevaApp.ReleaseLaunch && !closing && web != null && web.Source != null && IsMainHtml(web.Source.AbsoluteUri))
+        {
+            if (RevaApp.UpdateBootPending) await VerifyUpdateBootAsync(e.NavigationId);
+            if (!closing && !RevaApp.UpdateBootPending && updateCheck == null)
+                updateCheck = RunUpdateCheckAsync();
+        }
         if (!RevaApp.Smoke || smokeRunning || closing) return;
         smokeRunning = true;
         try
@@ -929,6 +1088,37 @@ window.__bridgeSmokeResult = null;
         }
     }
 
+    private async Task VerifyUpdateBootAsync(ulong navigation)
+    {
+        if (navigation != updateBootNavigation) return;
+        try
+        {
+            await RequireServicesAsync();
+            if (closing || !RevaApp.UpdateBootPending || navigation != updateBootNavigation) return;
+            // Use the real library render and search initialization. An empty library is valid.
+            string ready = await web.CoreWebView2.ExecuteScriptAsync(@"
+(function () {
+    var search = document.getElementById('search');
+    return document.readyState === 'complete' && !!document.body.dataset.tab &&
+        !!document.getElementById('grid') && !!search && typeof search.oninput === 'function' &&
+        typeof librarySearchMenu !== 'undefined' && !!librarySearchMenu &&
+        typeof window.bridgeServicesReady === 'function';
+})()");
+            if (closing || !RevaApp.UpdateBootPending || navigation != updateBootNavigation) return;
+            if (ready != "true" || web.Source == null || !IsMainHtml(web.Source.AbsoluteUri))
+            {
+                FailUpdateBoot();
+                return;
+            }
+            RevaApp.MarkUpdateHealthy();
+            updateBootTimer.Stop();
+        }
+        catch (Exception)
+        {
+            if (navigation == updateBootNavigation) FailUpdateBoot();
+        }
+    }
+
     private int ErrorCount()
     {
         ICollection errors = smokeResult["errors"] as ICollection;
@@ -947,7 +1137,8 @@ window.__bridgeSmokeResult = null;
             errors.Add(ex.ToString());
             smokeResult["errors"] = errors;
         }
-        else if (!closing) MessageBox.Show(this, ex.Message, "Reva", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        else if (!closing && !RevaApp.UpdateBootPending)
+            MessageBox.Show(this, ex.Message, "Reva", MessageBoxButtons.OK, MessageBoxIcon.Error);
         if (fatal && !closing) Close();
     }
 
@@ -959,11 +1150,18 @@ window.__bridgeSmokeResult = null;
         closing = true;
         activationTimer.Stop();
         smokeTimer.Stop();
+        if (updateBootTimer != null) updateBootTimer.Stop();
+        if (RevaApp.UpdateBootPending) RevaApp.ExitCode = 1;
         closingToken.Cancel();
         try
         {
-            // Finish an in-flight startup before releasing controls/process handles.
-            if (initialization != null && !initialization.IsCompleted) await initialization;
+            if (updateCheck != null) await updateCheck;
+            // A stalled WebView startup must not keep an unconfirmed update alive.
+            if (initialization != null && !initialization.IsCompleted)
+            {
+                if (RevaApp.UpdateBootPending) await Task.WhenAny(initialization, Task.Delay(3000));
+                else await initialization;
+            }
             if (servicesInitialization != null) await servicesInitialization;
             // A reload may also own a cancellable preparation subprocess.
             await pageGate.WaitAsync();
@@ -1029,7 +1227,10 @@ window.__bridgeSmokeResult = null;
         catch (Exception ex)
         {
             RevaApp.ExitCode = 1;
-            if (!RevaApp.Smoke) MessageBox.Show(ex.Message, "Reva", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!RevaApp.Smoke)
+            {
+                if (!RevaApp.UpdateBootPending) MessageBox.Show(ex.Message, "Reva", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
             else
             {
                 try { Report(ex, false); smokeResult["exitCode"] = 1; RevaApp.SaveResult(smokeResult); }
@@ -1046,6 +1247,9 @@ window.__bridgeSmokeResult = null;
         {
             activationTimer.Dispose();
             smokeTimer.Dispose();
+            if (updateBootTimer != null) updateBootTimer.Dispose();
+            if (updateCheck != null && !updateCheck.IsCompleted) closingToken.Cancel();
+            if (updateCheckJob != null) { updateCheckJob.Dispose(); updateCheckJob = null; }
             if (libraryNotification != null) { libraryNotification.Visible = false; libraryNotification.Dispose(); libraryNotification = null; }
             if (accountJob != null) { accountJob.Dispose(); accountJob = null; }
             if (accountProcess != null) { accountProcess.Dispose(); accountProcess = null; }
@@ -1053,8 +1257,8 @@ window.__bridgeSmokeResult = null;
         base.Dispose(disposing);
     }
 
-    // Only the resolver enters this private, unnamed job. Suspend creation prevents
-    // the venv redirector from spawning its child before assignment.
+    // Each job owns one subprocess tree. Suspend creation so the venv redirector
+    // cannot spawn its child before assignment.
     private sealed class ResolverJob : IDisposable
     {
         private IntPtr handle;
@@ -1078,8 +1282,29 @@ window.__bridgeSmokeResult = null;
             STARTUPINFO startup = new STARTUPINFO();
             startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             PROCESS_INFORMATION process;
-            if (!CreateProcess(file, new StringBuilder(Quote(file) + " " + arguments), IntPtr.Zero,
-                IntPtr.Zero, false, 0x08000004, IntPtr.Zero, RevaApp.Root, ref startup, out process))
+            IntPtr environment = IntPtr.Zero;
+            if (RevaApp.IsolatedRoot)
+            {
+                SortedDictionary<string, string> variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+                    variables[Convert.ToString(entry.Key)] = Convert.ToString(entry.Value);
+                variables["BRIDGE_MANAGER_PORT"] = RevaApp.ManagerPort;
+                variables["BRIDGE_PORT"] = RevaApp.ResolverPort;
+                variables["BRIDGE_HOME"] = RevaApp.Root;
+                StringBuilder values = new StringBuilder();
+                foreach (KeyValuePair<string, string> entry in variables)
+                    values.Append(entry.Key).Append('=').Append(entry.Value).Append('\0');
+                values.Append('\0');
+                environment = Marshal.StringToHGlobalUni(values.ToString());
+            }
+            bool launched;
+            try
+            {
+                launched = CreateProcess(file, new StringBuilder(Quote(file) + " " + arguments), IntPtr.Zero,
+                    IntPtr.Zero, false, 0x08000404, environment, RevaApp.Root, ref startup, out process);
+            }
+            finally { if (environment != IntPtr.Zero) Marshal.FreeHGlobal(environment); }
+            if (!launched)
             {
                 int error = Marshal.GetLastWin32Error();
                 Dispose();

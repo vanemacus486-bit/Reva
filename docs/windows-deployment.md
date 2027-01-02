@@ -56,6 +56,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Check
 
 `-Check` 检查系统前置、发布文件、项目 SDK DLL、虚拟环境及 Python 依赖，并查看常见桌面快捷方式和当前用户的旧浏览器协议。它不联网下载、不启动 Reva 或 Edge，也不扫码、同步或读取库内容和登录资料。退出码 `0` 表示部署检查通过，`1` 表示有失败项。黄色提示单独出现时不影响退出码。通过后仍需在目标机打开应用确认界面可用，扫码、播放和同步需另行联网验证。
 
+## 软件更新
+
+v1.1.0 请从 [GitHub Releases](https://github.com/vanemacus486-bit/Reva/releases/latest) 下载完整安装包，关闭正在运行的 Reva 后再安装。本版没有配置 `reva-release.json`，不会自动检查更新。
+
+只有带发行元数据的版本才会在启动后检查签名更新。通过校验的更新会在下次启动时安装。可以在安装目录创建空文件 `.reva-update/disabled` 停用检查和待安装更新。若启动失败，程序会尝试回退程序文件，回退范围不含资料库。详见[更新与恢复说明](https://github.com/vanemacus486-bit/Reva/blob/v1.1.0/docs/app-updates.md)。
+
 ## 升级、换路径或换电脑
 
 - 换电脑时，优先在旧设备的「设置 → 个人数据」创建备份。新设备从完整发布包安装，用同一账号登录后恢复备份。备份仅在自己的可信设备间转移。

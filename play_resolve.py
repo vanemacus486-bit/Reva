@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Bridge 直链解析小服务（按需启动 + 空闲自退 + 不下载不落盘）。
+"""Bridge 直链解析与本地下载服务（按需启动 + 空闲自退）。
 
 页面（file:// 的 Bridge.html）拿它换抖音直链，好让**自己的 <video>** 播 ——
 这样才能「点一下就播」（跨域 iframe 不给自动播）。
@@ -36,7 +36,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from reva.paths import PORT, DATA, ACCOUNT
+from reva.paths import PORT, DATA, ACCOUNT, BASE
+from reva import downloads
 PORT = PORT
 IDLE_EXIT = 3600                      # 60 分钟没人用才退出（原 20 分钟：用户「看着看着又要等」多半就是它刚自退、
                                       # 下一条还得重走 wscript→pythonw 拉起 + 轮询 ping，2026-10-14 调长）
@@ -58,7 +59,54 @@ def log(*a):
 
 
 class BridgeHTTPServer(BoundedHTTPServer):
-    pass
+    def __init__(self, address, handler, *, token=None, consume_sync=False):
+        self.base = BASE
+        self.downloads = downloads.Downloads(self.base, ACCOUNT)
+        self.cache_lock = threading.Lock()
+        self.cache_stop = threading.Event()
+        self.cache_thread = None
+        super().__init__(address, handler, token=token)
+        if consume_sync:
+            self.cache_thread = threading.Thread(target=self._consume_sync, daemon=True,
+                                                 name='reva-sync-cache')
+            self.cache_thread.start()
+
+    def _consume_sync(self):
+        # The sync worker publishes to disk. Only the account's playback service
+        # owns the download queue, including after a service restart.
+        from reva import sync_cache
+        while not self.cache_stop.is_set():
+            try:
+                with self.cache_lock:
+                    sync_cache.drain(self.base, self.downloads.account, self.downloads)
+            except (OSError, ValueError) as error:
+                # Leave undelivered items in the inbox, without logging their contents.
+                print('暂存任务读取失败', type(error).__name__, flush=True)
+                if self.cache_stop.wait(15):
+                    break
+            self.cache_stop.wait(2)
+
+    def server_close(self):
+        self.cache_stop.set()
+        if self.cache_thread is not None:
+            self.cache_thread.join(timeout=3)
+        super().server_close()
+
+    def cache_setting(self, payload):
+        from reva import sync_cache
+        account = self.downloads.account
+        if payload.get('account') != account:
+            raise downloads.DownloadError('下载服务与页面账号不一致')
+        with self.cache_lock:
+            if payload['action'] == 'cache_set':
+                enabled = payload.get('enabled')
+                if type(enabled) is not bool:
+                    raise downloads.DownloadError('暂存开关无效')
+                sync_cache.set_enabled(self.base, account, enabled)
+                if not enabled:
+                    self.downloads.cancel_pending_sync()
+            return {'ok': True, 'account': account,
+                    'enabled': sync_cache.is_enabled(self.base, account)}
 
 
 class Handler(LocalBoundary, BaseHTTPRequestHandler):
@@ -69,6 +117,11 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
         pass
 
     def _send(self, obj, code=200):
+        if (self.command == 'POST' and self.path.partition('?')[0] == '/downloads'
+                and obj.get('ok') is False and 'error' not in obj):
+            errors = {401: '下载请求未授权', 403: '下载请求来源无效',
+                      408: '下载请求读取超时', 413: '下载请求过大'}
+            obj = {'ok': False, 'error': errors.get(code, '下载请求无效')}
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -76,16 +129,26 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
         self._cors()
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        try:
-            self.wfile.write(body)
-        except Exception:
-            pass
+        if self.command != 'HEAD':
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
 
     def do_OPTIONS(self):
         if not self._local_request():
             return
         self.send_response(204)
-        self._cors()
+        if self.path.startswith(downloads.MEDIA_PREFIX):
+            origin = self.headers.get('Origin')
+            if origin is not None:
+                self.send_header('Access-Control-Allow-Origin', origin)
+                self.send_header('Vary', 'Origin')
+                self.send_header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+                self.send_header('Access-Control-Allow-Headers', 'Range')
+                self.send_header('Access-Control-Allow-Private-Network', 'true')
+        else:
+            self._cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -99,7 +162,7 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
             return
         u = urllib.parse.urlparse(self.path)
         try:
-            payload = self._payload()
+            payload = self._payload(downloads.MAX_BODY) if u.path == '/downloads' else self._payload()
         except OverflowError:
             self.close_connection = True
             return self._send({"ok": False, "err": "body too large"}, 413)
@@ -110,10 +173,28 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
             self.close_connection = True
             return self._send({"ok": False, "err": "invalid body"}, 400)
         _last_hit = time.time()
+        if u.path == '/downloads':
+            try:
+                if payload.get('action') in ('cache_get', 'cache_set'):
+                    result = self.server.cache_setting(payload)
+                else:
+                    result = self.server.downloads.dispatch(payload, self.server.server_port)
+            except downloads.DownloadError as error:
+                return self._send({'ok': False, 'error': str(error)}, 400)
+            except Exception:
+                return self._send({'ok': False, 'error': '本地下载目录暂不可用，请重试'}, 500)
+            return self._send(result)
         if u.path == "/quit":
             self._send({"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
+        if u.path == '/recycle/check':
+            from reva import recycle_check
+            try:
+                result, status = recycle_check.dispatch(payload)
+            except Exception:
+                result, status = {'ok': False, 'error': 'local_read'}, 500
+            return self._send(result, status)
         if u.path == '/discover/likes':
             from reva import discover_likes
             try:
@@ -242,10 +323,22 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
             log("分类规则重建失败", str(e)[:140])
             return self._send({"ok": False, "err": str(e)[:160]}, 500)
 
+    def do_HEAD(self):
+        if not self._local_request():
+            return
+        if self.path.startswith(downloads.MEDIA_PREFIX):
+            return self.server.downloads.serve(self, self.path, head=True)
+        return self._send({'ok': False, 'err': '404'}, 404)
+
     def do_GET(self):
         global _last_hit
         if not self._local_request():
             return
+        # Native media elements cannot set the API header. Only opaque, per-process
+        # URLs issued by the authenticated list can read completed local assets.
+        if self.path.startswith(downloads.MEDIA_PREFIX):
+            _last_hit = time.time()
+            return self.server.downloads.serve(self, self.path)
         u = urllib.parse.urlparse(self.path)
         try:
             q = urllib.parse.parse_qs(u.query, max_num_fields=128,
@@ -384,10 +477,10 @@ class Handler(LocalBoundary, BaseHTTPRequestHandler):
         return self._send({"ok": False, "err": "404"}, 404)
 
 
-def _idle_watch():
+def _idle_watch(server):
     while True:
         time.sleep(30)
-        if time.time() - _last_hit > IDLE_EXIT:
+        if time.time() - _last_hit > IDLE_EXIT and not server.downloads.busy:
             log("空闲 {}s，自退".format(IDLE_EXIT))
             os._exit(0)
 
@@ -423,12 +516,12 @@ def main():
     from reva.private import prepare_local
     token = prepare_local()
     try:
-        srv = BridgeHTTPServer(("127.0.0.1", PORT), Handler, token=token)
+        srv = BridgeHTTPServer(("127.0.0.1", PORT), Handler, token=token, consume_sync=True)
     except OSError as e:
         log("端口 {} 起不来（{}）：多半已经有一个实例在跑，直接退出".format(PORT, e))
         return 0
     srv.daemon_threads = True
-    threading.Thread(target=_idle_watch, daemon=True).start()
+    threading.Thread(target=_idle_watch, args=(srv,), daemon=True).start()
     log("服务启动 http://127.0.0.1:{}（pid {}，空闲 {}s 自退）".format(PORT, os.getpid(), IDLE_EXIT))
     try:
         srv.serve_forever()
